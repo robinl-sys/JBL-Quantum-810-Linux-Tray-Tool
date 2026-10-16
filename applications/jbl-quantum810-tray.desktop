@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=JBL Quantum 810 Battery Tray
+Comment=Monitor battery and control JBL Quantum 810 headsets
+Exec=jbl-quantum810-tray
+Icon=jbl-quantum810-tray
+Terminal=false
+Categories=Utility;
+Keywords=battery;headset;JBL;Quantum;tray;
