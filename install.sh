@@ -100,6 +100,7 @@ if [[ -n "${TRAY_ARGS}" ]]; then
   echo "Tray launch flags: ${TRAY_ARGS}"
 else
   echo "Tip: pass tray flags to bake them in, e.g.: ./install.sh --enable-controls"
+  echo "     (auto lights-off defaults to 15%; tune with --auto-lights-off PERCENT, 0 disables)"
 fi
 echo
 echo "If the tray does not appear, install the AppIndicator dependencies:"

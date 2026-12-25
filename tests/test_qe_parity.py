@@ -241,6 +241,70 @@ rd, s = sidetone_case(bytes([0x67, 0x01]))
 check("sidetone sent when fresh GET says unmuted", rd.send_feature.call_count == 1)
 
 
+# 10. auto lights-off on low battery ---------------------------------------------------------
+check("auto lights-off: default threshold 15% (headset warning level), 3% re-arm margin",
+      m.LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT == 15 and m.LIGHTS_OFF_REARM_MARGIN == 3)
+
+def auto_lights_case(threshold=15, lights_on=True, send_ok=True, busy=False):
+    rd = mock.MagicMock()
+    rd.send_feature.return_value = send_ok
+    rd.read_feature.return_value = bytes([0x4A, 0])
+    notifier = mock.MagicMock()
+    s = types.SimpleNamespace(
+        lights_off_threshold=threshold, _lights_off_fired=False, _lights_on=lights_on,
+        hidraw_reader=rd, _lighting_busy=busy, _lighting_abort=False,
+        _lighting_pending={"x": 1}, _model_name="JBL Quantum810 Wireless",
+        notifier=notifier,
+    )
+    s._maybe_auto_lights_off = App._maybe_auto_lights_off.__get__(s)
+    return s, rd, notifier
+
+s, rd, nt = auto_lights_case()
+fired = App._maybe_auto_lights_off(s, 20)
+check("auto lights-off: nothing above the threshold", fired is False and rd.send_feature.call_count == 0)
+fired = App._maybe_auto_lights_off(s, 15)
+check("auto lights-off: fires at 15% (0x4b 0), flips state, notifies once",
+      fired is True and rd.send_feature.call_args_list == [mock.call(0x4B, 0)]
+      and s._lights_on is False and nt.send.call_count == 1)
+fired = App._maybe_auto_lights_off(s, 10)
+check("auto lights-off: does not repeat while still low", fired is False and rd.send_feature.call_count == 1)
+App._maybe_auto_lights_off(s, 20)  # > threshold + margin -> re-arm
+s._lights_on = True
+fired = App._maybe_auto_lights_off(s, 14)
+check("auto lights-off: re-arms after recovery and fires again",
+      fired is True and rd.send_feature.call_count == 2 and nt.send.call_count == 2)
+
+s, rd, nt = auto_lights_case(threshold=0)
+check("auto lights-off: threshold 0 disables",
+      App._maybe_auto_lights_off(s, 5) is False and rd.send_feature.call_count == 0)
+
+s, rd, nt = auto_lights_case(lights_on=False)
+fired = App._maybe_auto_lights_off(s, 10)
+check("auto lights-off: skipped when lights already off (crossing remembered)",
+      fired is False and rd.send_feature.call_count == 0 and s._lights_off_fired is True)
+
+s, rd, nt = auto_lights_case(lights_on=None)
+fired = App._maybe_auto_lights_off(s, 10)
+check("auto lights-off: unknown lights state still turns lights off",
+      fired is True and rd.send_feature.call_count == 1 and s._lights_on is False)
+
+s, rd, nt = auto_lights_case(busy=True)
+fired = App._maybe_auto_lights_off(s, 10)
+check("auto lights-off: aborts an in-flight lighting write",
+      fired is True and s._lighting_abort is True and s._lighting_pending is None)
+
+s, rd, nt = auto_lights_case(send_ok=False)
+fired = App._maybe_auto_lights_off(s, 10)
+fired2 = App._maybe_auto_lights_off(s, 10)
+check("auto lights-off: failed send leaves flag unset and retries",
+      fired is False and fired2 is False and s._lights_off_fired is False
+      and rd.send_feature.call_count == 2)
+
+s, rd, nt = auto_lights_case()
+s.hidraw_reader = None
+check("auto lights-off: no hidraw reader -> no action",
+      App._maybe_auto_lights_off(s, 10) is False and rd.send_feature.call_count == 0)
+
 # --- HID lock (tray vs tools) -------------------------------------------------------------
 import subprocess
 lock_dir = tempfile.mkdtemp()

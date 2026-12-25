@@ -282,4 +282,8 @@ mute actually gates the capture path.
 - `jbl_quantum_810_tray.py` - tray shows ANC/mic/mix/lights/sidetone/serial
   plus a battery drain estimate; menu controls behind `--enable-controls`
   (ANC cycle, lights toggle, sidetone radio group) including a **Lighting**
-  submenu with a color picker and presets (breathing effect)
+  submenu with a color picker and presets (breathing effect). Automatic
+  lights-off on low battery (feature `0x4b`, default at 15 %, see
+  `docs/Usage.md`) is on by default: an optional **Auto power off** radio
+  submenu and **Auto lights off** info row complete the menu. Lighting usage
+  and recipes: `docs/RGB_Lighting.md`.

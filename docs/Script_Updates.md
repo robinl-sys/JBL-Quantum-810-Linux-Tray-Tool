@@ -1,6 +1,31 @@
 # Script Updates
 
-## Latest updates (2026-10-02)
+## Latest updates (2026-12-25)
+
+### Automatic lights-off on low battery (+ frontpage / docs split)
+
+- **Auto lights-off** (`jbl_quantum_810_tray.py`): when the battery drops to
+  **15 % or below** the tray turns the headset lights off once via feature
+  report `0x4b 00` (with `0x4a` read-back) and sends a desktop notification.
+  15 % is the default because the headset itself starts emitting warning
+  sounds there. New flag `--auto-lights-off PERCENT` (default `15`, `0`
+  disables, clamped 0..100); independent of `--enable-controls`.
+  - Fires once per downward crossing and re-arms once the battery recovers
+    3 % above the threshold (same hysteresis as the low-battery alerts), so a
+    recharge cycle can trigger it again.
+  - Skips when the lights are already known off (crossing still remembered);
+    aborts an in-flight lighting color write so its lights-on commit cannot
+    override the lights-off; retries on the next tick if the send fails.
+  - New info row `Auto lights off: at 15%` in the tray menu + a tooltip line.
+- **Tests** (`tests/test_qe_parity.py`): 11 new hardware-free checks for the
+  auto lights-off behaviour (47 checks total, all passing).
+- **Docs**: `README.md` rewritten as a visitor-facing frontpage; technical
+  details moved into `docs/Usage.md`, `docs/RGB_Lighting.md`, `docs/Tools.md`
+  and a new `docs/README.md` index. `docs/QE-Parity.md` and
+  `docs/HID_Reports.md` cross-referenced. `install.sh` tip mentions the new
+  flag.
+
+## Updates (2026-10-02)
 
 ### Auto power off control + `0x75` decode
 

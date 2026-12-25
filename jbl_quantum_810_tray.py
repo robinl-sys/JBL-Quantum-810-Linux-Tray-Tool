@@ -13,6 +13,10 @@ JBL Quantum 810 - Tray Battery Monitor and tools (Linux)
 - Desktop notifications: low battery (20/10/5%) and dongle
   connect/disconnect; mute notifications opt-in via --notify-mute;
   everything off with --no-notifications.
+- Automatic lights-off on low battery: when the battery drops to 15% or
+  below (configurable via --auto-lights-off, 0 disables) the headset
+  lights are turned off once to save power - 15% is where the headset
+  itself starts emitting warning sounds.
 - Battery history (CSV) + estimated runtime left computed from the
   battery drain rate.
 
@@ -66,6 +70,16 @@ HISTORY_CSV = os.path.join(HISTORY_DIR, "history.csv")
 # desktop notification when crossed downward and re-arms once the battery
 # has recovered 3% above it (e.g. after recharging).
 LOW_BATTERY_LEVELS = (20, 10, 5)
+# Automatic lights-off on low battery: when the battery drops to this
+# threshold (percent) or below, the tray turns the headset lights off once
+# (feature 0x4b) to save power. 15% is the default because that is when the
+# headset itself starts emitting warning sounds. 0 disables the feature
+# (--auto-lights-off).
+LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT = 15
+# The auto lights-off re-arms once the battery has recovered this many
+# percent above the threshold (same hysteresis as the low-battery alerts),
+# so a recharge cycle can trigger it again later.
+LIGHTS_OFF_REARM_MARGIN = 3
 # --- Lighting (RGB) feature reports (Quantum 810, verified live) ----------------
 # The lighting SETs only take effect after the QuantumENGINE connect-time
 # GET round ("arming"): without it the dongle caches the SETs but the
@@ -1667,7 +1681,7 @@ class PyUsbBatteryReader:
 
 
 class BatteryTrayApp:
-    def __init__(self, refresh_seconds: float, prefer_pyusb: bool, pyusb_detach: bool, numeric_icon: bool = True, enable_controls: bool = False, notifications: bool = True, notify_mute: bool = False, lighting_delay: float = LIGHT_SET_DELAY, lighting_reset_segments: int = LIGHT_RESET_SEGMENTS):
+    def __init__(self, refresh_seconds: float, prefer_pyusb: bool, pyusb_detach: bool, numeric_icon: bool = True, enable_controls: bool = False, notifications: bool = True, notify_mute: bool = False, lighting_delay: float = LIGHT_SET_DELAY, lighting_reset_segments: int = LIGHT_RESET_SEGMENTS, lights_off_threshold: int = LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT):
         self.refresh_seconds = max(0.2, refresh_seconds)
         self.prefer_pyusb = prefer_pyusb
 
@@ -1718,6 +1732,12 @@ class BatteryTrayApp:
         self.notify_mute = notify_mute
         self._alerted_levels: set = set()
         self.history = BatteryHistory()
+
+        # Automatic lights-off on low battery (feature 0x4b; default 15%,
+        # 0 disables). Fires once per downward crossing and re-arms once the
+        # battery recovers LIGHTS_OFF_REARM_MARGIN above the threshold.
+        self.lights_off_threshold = max(0, min(100, int(lights_off_threshold)))
+        self._lights_off_fired = False
 
         self.hidraw_reader: Optional[HidrawBatteryReader] = None
         # Keep `pyusb_detach` for CLI compatibility, but the default behavior
@@ -1871,6 +1891,11 @@ class BatteryTrayApp:
         self._menu_auto_power_off_item = self.Gtk.MenuItem(label="Auto power off: --")
         self._menu_auto_power_off_item.set_sensitive(False)
         menu.append(self._menu_auto_power_off_item)
+
+        # Auto lights-off threshold info row (feature 0x4b on low battery).
+        self._menu_auto_lights_off_item = self.Gtk.MenuItem(label="Auto lights off: --")
+        self._menu_auto_lights_off_item.set_sensitive(False)
+        menu.append(self._menu_auto_lights_off_item)
 
         self._menu_serial_item = self.Gtk.MenuItem(label="Serial: --")
         self._menu_serial_item.set_sensitive(False)
@@ -2664,6 +2689,58 @@ class BatteryTrayApp:
             if percent > level + 3:
                 self._alerted_levels.discard(level)
 
+    def _maybe_auto_lights_off(self, percent: int) -> bool:
+        """Turn the headset lights off once when the battery gets low.
+
+        Fires when the battery drops to ``lights_off_threshold`` (default
+        15%, the level where the headset itself starts emitting warning
+        sounds) or below, and only once per downward crossing: the flag
+        re-arms once the battery has recovered ``LIGHTS_OFF_REARM_MARGIN``
+        above the threshold (e.g. after recharging), mirroring the
+        low-battery notifications. ``lights_off_threshold == 0`` disables
+        the feature.
+
+        Uses the same race handling as ``_toggle_lights``: an in-flight
+        lighting write is aborted so its lights-on commit cannot override
+        this lights-off. Returns True when a lights-off command was sent.
+        """
+        threshold = self.lights_off_threshold
+        if threshold <= 0:
+            return False
+        if percent > threshold + LIGHTS_OFF_REARM_MARGIN:
+            self._lights_off_fired = False
+            return False
+        if percent > threshold or self._lights_off_fired:
+            return False
+        if self.hidraw_reader is None:
+            return False
+        if self._lights_on is False:
+            # Lights are already off: nothing to save, just remember the
+            # crossing so the tick does not re-check it every time.
+            self._lights_off_fired = True
+            return False
+        if self._lighting_busy:
+            # An in-flight lighting write ends with its own lights-on commit,
+            # which would override this lights-off: abort it.
+            self._lighting_abort = True
+            self._lighting_pending = None
+            _log("Low-battery lights-off: aborting the in-flight lighting write (lights off requested)")
+        if not self.hidraw_reader.send_feature(0x4B, 0):
+            # Send failed: leave the flag unset so the next tick retries.
+            return False
+        self._lights_off_fired = True
+        self._lights_on = False
+        state = self.hidraw_reader.read_feature(0x4A, 2)
+        echoed = state[1] if state and len(state) > 1 else None
+        _log(f"Low-battery lights-off: battery {percent}% <= {threshold}%, "
+             f"lights off (feature 0x4b; read-back 0x4a: {echoed})")
+        self.notifier.send(
+            f"{self._model_name} lights turned off",
+            f"Battery is at {percent}% (auto lights-off threshold {threshold}%).",
+            icon="battery-caution-symbolic",
+        )
+        return True
+
     def _tick(self):
         # Pick up a hidraw node that appeared after startup (e.g. after the
         # dongle was replugged following a pyusb session).
@@ -2770,6 +2847,16 @@ class BatteryTrayApp:
                     needs_render = True
             except Exception:
                 pass
+        # Automatic lights-off on low battery: evaluated after the event and
+        # read-back round above, so a headset that is already below the
+        # threshold when the tray starts is handled too (as soon as the
+        # lights state is known).
+        if self.last_sample is not None:
+            try:
+                if self._maybe_auto_lights_off(self.last_sample.percent):
+                    needs_render = True
+            except Exception:
+                pass
         # Always render, but force update if something changed
         if needs_render or (battery_sample is not None and self._last_label == "--%"):
             self._last_label = None  # Force label update
@@ -2873,6 +2960,12 @@ class BatteryTrayApp:
             if getattr(self, "_menu_auto_power_off_item", None) is not None:
                 apo_txt = StatusSample.AUTO_POWER_OFF_NAMES.get(self._auto_power_off) if self._auto_power_off is not None else None
                 self._menu_auto_power_off_item.set_label(f"Auto power off: {apo_txt or '--'}")
+            if getattr(self, "_menu_auto_lights_off_item", None) is not None:
+                threshold = getattr(self, "lights_off_threshold", 0)
+                self._menu_auto_lights_off_item.set_label(
+                    f"Auto lights off: at {threshold}%" if threshold > 0
+                    else "Auto lights off: disabled"
+                )
             if getattr(self, "_sidetone_menu_item", None) is not None:
                 # Grey out the sidetone control while muted (mirrors the
                 # QuantumENGINE behaviour of disabling sidetone on mute).
@@ -2894,12 +2987,15 @@ class BatteryTrayApp:
             lights_status = "--" if self._lights_on is None else ("on" if self._lights_on else "off")
             sidetone_status = StatusSample.SIDETONE_NAMES.get(self._sidetone) if self._sidetone is not None else "--"
             apo_status = StatusSample.AUTO_POWER_OFF_NAMES.get(self._auto_power_off) if self._auto_power_off is not None else "--"
+            auto_lights_off_status = (f"at {self.lights_off_threshold}%"
+                                      if getattr(self, "lights_off_threshold", 0) > 0 else "disabled")
             est_line = f"{est_tip}\n" if est_tip else ""
             tip = (f"{self._model_name}: {self.last_sample.percent}%\n"
                    f"Microphone: {mute_status}\n"
                    f"ANC: {anc_status}\n"
                    f"Game/Chat mix: {mix_status}\n"
                    f"Lights: {lights_status}\n"
+                   f"Auto lights off: {auto_lights_off_status}\n"
                    f"Sidetone: {sidetone_status}\n"
                    f"Auto power off: {apo_status}\n"
                    f"{est_line}"
@@ -2999,6 +3095,17 @@ def main() -> int:
         action="store_true",
         help="Also send a desktop notification on every mute change.",
     )
+    parser.add_argument(
+        "--auto-lights-off",
+        type=lambda s: max(0, min(100, int(s, 0))),
+        default=LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT,
+        metavar="PERCENT",
+        help="Automatically turn the headset lights off once when the battery "
+        "drops to PERCENT or below (default: %d - the level where the headset "
+        "itself starts emitting warning sounds; 0 disables). This changes "
+        "device state via feature report 0x4b and is independent of "
+        "--enable-controls." % LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT,
+    )
     args = parser.parse_args()
 
     app = BatteryTrayApp(
@@ -3011,6 +3118,7 @@ def main() -> int:
         notify_mute=args.notify_mute,
         lighting_delay=args.lighting_delay,
         lighting_reset_segments=args.lighting_reset_segments,
+        lights_off_threshold=args.auto_lights_off,
     )
     app.run()
     return 0

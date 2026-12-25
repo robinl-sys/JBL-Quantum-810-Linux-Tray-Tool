@@ -1,0 +1,86 @@
+# RGB Lighting (experimental)
+
+The Quantum 810's lighting (logo + earcup ring) can be controlled from Linux
+via HID feature reports (`0x4c`/`0x4d` color table + `0x4b` commit). The
+protocol was decoded from QuantumENGINE USB captures and verified live on a
+Quantum 810 - full protocol map: `docs/HID_Reports.md` ("Lighting (RGB)").
+The tray's lighting write is tunable via `--lighting-delay` /
+`--lighting-reset-segments` (see `docs/Usage.md`).
+
+## Verified behavior
+
+- A solid color is written as **5 identical segments per element** and renders
+  as a **breathing-style pulse**. Each element (logo / ring) can be colored
+  independently, and each of the 5 segments can take its own color (the
+  factory table itself uses a magenta accent on one segment). The **mode**
+  (Breathing/Glitch/Solid/Wave) and **speed** (0.5x/1x/1.5x/2x) are separate
+  selectors - see "Lighting" below.
+- Lighting SETs are ignored unless the dongle is **armed** first (the
+  QuantumENGINE connect-time GET round - both the tray and the CLI do this
+  automatically). The armed state persists for several minutes.
+- **Tray** (QuantumENGINE recipe, verified live): per element one `0x4c`
+  header + n x `0x4d` frames, then a **single `0x4b 01`** commit - no clear
+  pass, no `4b 00` flick, no read-back loop (~13 reports instead of ~26-40),
+  bursts at least 1 s apart, and the whole burst holds the HID lock. Set
+  `JBL_TRAY_LEGACY_LIGHTING=1` to restore the old clear pass + off->on flick.
+- **CLI** (`tools/jbl_rgb.py`) still uses the older two-pass write with the
+  off->on flick; it is an experiment tool and does not share the tray's recipe.
+- There is **no read-back** for the color table; colors persist until
+  overwritten. `--default` replays the factory teal table (`33 ff cc`),
+  QuantumENGINE on Windows can always restore them.
+
+## Tray controls (with `--enable-controls`)
+
+Menu -> **Lighting** -> **Solid color...** (both elements), the presets
+**Red / Green / Blue / White / Teal (factory)**, **Logo color...** /
+**Ring color...** (set one element independently), **Custom (segments)...**
+(a 2x5 grid of color swatches - logo/ring x 5 segments), **Speed**
+(0.5x/1x/1.5x - the 2x strobe value is omitted), **Mode**
+(Breathing/Glitch/Solid/Wave - "Solid" greys out Speed) or **Reset to factory**.
+
+## CLI
+
+```bash
+python3 tools/jbl_rgb.py --status                  # read-only probe
+python3 tools/jbl_rgb.py --solid ff0000 --lights on          # red, breathing effect
+python3 tools/jbl_rgb.py --solid 00ffcc --element logo       # only the logo
+python3 tools/jbl_rgb.py --solid ff8800 --speed 0x32 --mode 0x05  # tempo/M-byte experiments
+python3 tools/jbl_rgb.py --logo ff0000 --ring 0000ff         # different color per element
+python3 tools/jbl_rgb.py --segments-colors ff0000,00ff00,0000ff,ffffff,000000  # per segment
+python3 tools/jbl_rgb.py --segments-colors ff0000,00ff00 --element ring  # ring only, 2 segments
+python3 tools/jbl_rgb.py --default --lights off    # factory teal + lights off
+python3 tools/jbl_rgb.py --raw "4c 00 64 05;4d 00 00 ff 00 00 02 00"  # raw feature reports
+```
+
+Options: `--element logo|ring|both` (verified: element 0 = logo, 1 = ring),
+`--logo RRGGBB` / `--ring RRGGBB` (solid color for one element; combine both
+for different colors), `--segments-colors C1,C2,...` (per-segment colors,
+1-5 entries, applied to `--element`), `--reset-segments N` (clearing pass
+before the final table, default 5; 0 disables - wipes stale colors of earlier
+writes), `--segments N` (final table segments per element, default 5 =
+QuantumENGINE-exact), `--speed` (0x4c tempo/speed byte, default `0x64`),
+`--mode` (0x4d mode byte: Wave=0x02 Breathing=0x00 Glitch=0x03 Solid=0x01,
+default `0x02` logo / `0x05` ring), `--delay SEC`
+(pause between SETs, default 0.02 s - dropped-write guard), `--lights
+on|off|keep` (state after the write, default `keep`) and `--listen SEC`
+(seconds to listen for `0x07` ACK events after a write).
+
+> ### WARNING: RGB value ranges - do NOT exceed these (can brick (permawedge) the lighting)
+>
+> From the original QuantumENGINE USB capture (`pcaps/`), the only values the
+> software ever sends are:
+>
+> | Field | Safe range |
+> |-------|------------|
+> | `0x4c` segment count | **1-5** (never more than 5) |
+> | `0x4c` speed byte | **`0x28`/`0x32`/`0x3c`/`0x46`/`0x4b`/`0x50`/`0x64`** (`0x19` = 2x excluded) |
+> | `0x4d` frame index | **0-4** |
+> | `0x4d` last byte | **0-8** (per-segment parameter, not `index*2`) |
+> | `0x4d` M byte | **`0x00`-`0x06`** |
+>
+> Writing outside these ranges (e.g. a segment count of 16 or 32) **deadlocks
+> the lighting MCU into a strobe** and is **not** recoverable by factory reset
+> or a normal power-off - the lighting ignores all further writes, even from
+> QuantumENGINE, and a firmware update may fail to complete. The CLI and tray
+> now **hard-clamp every value** to these ranges to make this impossible.
+> Full details and recovery notes: `docs/RGB_Safe_Ranges.md`.
