@@ -19,6 +19,11 @@ requests is a suspected cause of headset restarts. Override with
 - `tools/jbl_status_probe.py`: **live protocol probe** (`--monitor` decodes
   event packets, `--features` watches feature reports, `--scan` sweeps all
   report IDs, `--correlate` guides you through verifying each action)
+- `tools/call_probe.py`: **call-lights probe** - prints the live microphone
+  capture streams (`pactl list source-outputs`) with the parsed app name/role
+  and whether `--call-lights` would count them as a call (`--watch`, `--any-mic`,
+  `--apps`); shares the tray's parser/allowlist. Audio-only, no HID access, so
+  it can run while the tray is up
 - `tools/jbl_battery_auto.py`: auto-detects the dongle (810) and monitors the battery
 - `tools/jbl_battery_hidraw.py`: full dump/analysis (has `--log`)
 - `tools/jbl_battery_monitor.py`: alternative via pyusb

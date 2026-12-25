@@ -20,6 +20,11 @@ JBL Quantum 810 - Tray Battery Monitor and tools (Linux)
 - Battery history (CSV) + estimated runtime left computed from the
   battery drain rate.
 - Inferred charging state (battery trend; the dongle has no charging flag).
+- Opt-in in-call lights (--call-lights): while Discord/Zoom/Teams/Slack/... captures
+  the microphone (PulseAudio/PipeWire-pulse source-output watched via `pactl`),
+  the lights switch to a solid bright red and the previous lighting is restored
+  when the call ends; --call-lights-only keeps the headset dark between calls.
+  See docs/RGB_Lighting.md / docs/Usage.md.
 - Hand-editable SVG assets live in assets/ (tray badge template + menu icons).
 
 Battery format confirmed in this repo (same for both models):
@@ -33,6 +38,9 @@ import errno
 import fcntl
 import hashlib
 import os
+import select
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -177,6 +185,36 @@ LIGHT_LEGACY_RECIPE = os.environ.get("JBL_TRAY_LEGACY_LIGHTING") == "1"
 LIGHT_MIN_BURST_GAP = 1.0      # seconds between lighting bursts (QuantumENGINE: >= 2.5 s, human-paced)
 # GET lengths seen on the wire from QuantumENGINE: 2 bytes (report id + value); 0x51 is 13.
 LIGHT_ARM_GET_LENGTHS = {0x51: 13}
+
+# --- In-call lights (Discord / Zoom / Teams / Slack / ...) ---------------------
+# Opt-in (--call-lights): while a call app captures the microphone (a
+# non-corked PulseAudio/PipeWire-pulse source-output), the headset lights up
+# in CALL_LIGHT_COLOR and goes back to the previous table/state when the call
+# ends. Detection is the audio stack itself: every call app (Discord, Zoom,
+# Teams, Slack, Signal, Telegram, ...) holds a capture stream for the whole
+# call, even while self-muted, so no per-app IPC is needed (Discord has no
+# local RPC on Linux, Zoom/Teams/Slack expose no call API at all).
+CALL_LIGHT_COLOR = (255, 0, 0)        # "bright red" (logo + ring, all segments)
+CALL_LIGHT_MODE = LIGHT_MODE_SOLID    # steady color (Solid = 0x01, safe range)
+CALL_HANGOVER_SECONDS = 5.0           # grace before restoring after the call ends
+CALL_CAPTURE_QUERY_DEBOUNCE = 0.3     # coalesce pactl subscribe events into one query
+CALL_POLL_FALLBACK_SECONDS = 3.0      # polling fallback when pactl subscribe is unusable
+# Microphone-capturing apps that count as a "call" (case-insensitive
+# substrings, matched against application.name / application.process.binary /
+# media.name / media.role). Browsers are deliberately NOT in the list (a
+# browser tab capturing audio is not necessarily a call): add them with
+# --call-apps or count any capture stream with --call-any-mic.
+DEFAULT_CALL_APP_PATTERNS = (
+    "discord", "zoom", "teams", "slack", "signal", "telegram", "skype",
+    "mumble", "teamspeak", "ts3", "jitsi", "element", "whatsapp",
+)
+# Properties of a capture stream that identify the app (matched in order for
+# the menu/tooltip/log label, all of them searched for the allowlist match).
+CALL_STREAM_LABEL_PROPS = ("application.name", "application.process.binary",
+                           "media.name", "node.name")
+CALL_STREAM_MATCH_PROPS = ("application.name", "application.process.binary",
+                           "media.name", "media.role", "node.name",
+                           "node.description", "client.name")
 
 
 def _import_appindicator():
@@ -410,6 +448,143 @@ def _clamp_light_mode(mode: int) -> int:
     """Clamp the 0x4d mode (M) byte to the safe values QuantumENGINE sends."""
     mode = int(mode)
     return mode if mode in LIGHT_SAFE_MODES else min(LIGHT_SAFE_MODES, key=lambda v: abs(v - mode))
+
+
+# --- In-call lights: pure helpers (no HID, no GTK - unit-testable) -------------
+
+def parse_call_color(text: Optional[str]) -> tuple:
+    """Parse an in-call color (`RRGGBB` / `#RRGGBB`); fall back to bright red."""
+    if not text:
+        return CALL_LIGHT_COLOR
+    s = str(text).strip().lstrip("#")
+    if len(s) != 6:
+        return CALL_LIGHT_COLOR
+    try:
+        return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+    except ValueError:
+        return CALL_LIGHT_COLOR
+
+
+def build_call_lighting_table(color: Optional[tuple] = None) -> dict:
+    """Lighting table for the in-call color: both elements, 5 identical segments."""
+    rgb = tuple(color) if color else CALL_LIGHT_COLOR
+    return {element: [rgb] * LIGHT_SEGMENTS for element in LIGHT_ELEMENTS}
+
+
+def pactl_env() -> dict:
+    """Environment for `pactl` calls: force the C locale.
+
+    `pactl` translates its field names ("Quellen-Ausgabe #426", "Unterbrochen:
+    nein", "Eigenschaften:" on a German locale), so the output is pinned to
+    English for parsing (the parser also tolerates the German names).
+    """
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    env["LANGUAGE"] = "C"
+    return env
+
+
+def parse_pactl_source_outputs(text: str) -> list:
+    """Parse `pactl list source-outputs` into capture-stream dicts.
+
+    Returns [{"index", "client", "source", "corked", "state", "props"}] where
+    props maps lowercased property names (application.name, media.name, ...)
+    to their unquoted values. Plain text output of `pactl` (the pipewire-pulse
+    server here reports protocol 35, which has no JSON output yet). Tolerates
+    translated output (block header = any "...#<n>" line, `Properties:` /
+    `Eigenschaften:`, `Corked:` / `Unterbrochen:`, `Source:` / `Quelle:`).
+    """
+    streams = []
+    cur = None
+    props_indent = None
+    for raw in (text or "").splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        expanded = raw.expandtabs(8)
+        indent = len(expanded) - len(expanded.lstrip())
+        head = stripped.rsplit("#", 1)
+        is_block_header = ("#" in stripped and len(head) == 2
+                           and head[1].strip().isdigit()
+                           and "=" not in stripped and ":" not in stripped)
+        if is_block_header:
+            cur = {"index": head[1].strip(), "client": None,
+                   "source": None, "corked": False, "state": None, "props": {}}
+            streams.append(cur)
+            props_indent = None
+            continue
+        if cur is None:
+            continue
+        if stripped.endswith(":") and "=" not in stripped:
+            # "Properties:" / "Eigenschaften:" (the only field line with an
+            # empty value; a property line can also end with ':' but has '=')
+            props_indent = indent
+            continue
+        if props_indent is not None and indent > props_indent:
+            if "=" not in stripped:
+                continue
+            key, val = stripped.split("=", 1)
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] == '"':
+                val = val[1:-1]
+            cur["props"][key.strip().lower()] = val
+            continue
+        props_indent = None
+        if ":" not in stripped:
+            continue
+        key, val = stripped.split(":", 1)
+        key = key.strip().lower()
+        val = val.strip()
+        if key == "client":
+            # "Client: 56" (same in German) or "Client: 56 (application.name)"
+            cur["client"] = val.split()[0].lstrip("#") if val else None
+        elif key in ("source", "quelle"):
+            cur["source"] = val.split()[0].lstrip("#") if val else None
+        elif key in ("corked", "unterbrochen"):
+            cur["corked"] = val.lower() in ("yes", "true", "1", "ja")
+        elif key in ("state", "zustand"):
+            cur["state"] = val.upper()
+    return streams
+
+
+def source_output_is_call(stream: dict, patterns=DEFAULT_CALL_APP_PATTERNS,
+                          any_mic: bool = False) -> bool:
+    """Does a parsed capture stream belong to a call app?
+
+    Corked streams (stream open but paused - e.g. a browser page that released
+    the mic) never count, nor do streams whose State is not RUNNING. With
+    `any_mic=True` (--call-any-mic) every remaining capture stream counts;
+    otherwise the lowercased stream properties are matched against the
+    allowlist substrings.
+    """
+    if not stream:
+        return False
+    if stream.get("corked"):
+        return False
+    state = stream.get("state")
+    if state and state != "RUNNING":
+        return False
+    props = stream.get("props") or {}
+    # pipewire-pulse has no `Corked:` field line - it exposes pulse.corked as a
+    # property instead (live-verified against PipeWire 1.6).
+    if str(props.get("pulse.corked", "")).strip().lower() in ("true", "1", "yes"):
+        return False
+    if any_mic:
+        return True
+    haystack = " ".join(str(props.get(key, "")) for key in CALL_STREAM_MATCH_PROPS).lower()
+    if not haystack.strip():
+        return False
+    return any(p and str(p).lower() in haystack for p in patterns)
+
+
+def call_app_label(stream: Optional[dict]) -> str:
+    """Human-readable app name for the menu/tooltip/log (best effort)."""
+    props = (stream or {}).get("props") or {}
+    for key in CALL_STREAM_LABEL_PROPS:
+        val = props.get(key)
+        if val:
+            return str(val)
+    return "call"
 
 
 def _log(msg: str) -> None:
@@ -1817,8 +1992,178 @@ class PyUsbBatteryReader:
             return None, None
 
 
+class CallMonitor:
+    """Watch PulseAudio/PipeWire-pulse capture streams for call apps.
+
+    Event-driven like the rest of the tray: a `pactl subscribe` child process
+    signals source-output changes, which are coalesced
+    (CALL_CAPTURE_QUERY_DEBOUNCE) into one `pactl list source-outputs` query on
+    a worker thread. Falls back to polling when `pactl subscribe` is unusable,
+    restarts the child when the audio server goes away (PipeWire restart), and
+    disables itself with one log line when `pactl` is missing.
+
+    Results are delivered as `on_change(active, label)` on the GTK main loop
+    via `glib_idle_add` (the same pattern the lighting worker uses).
+    """
+
+    def __init__(self, on_change, patterns=DEFAULT_CALL_APP_PATTERNS,
+                 any_mic: bool = False, glib_idle_add=None):
+        self.on_change = on_change
+        self.patterns = tuple(patterns)
+        self.any_mic = bool(any_mic)
+        self._glib_idle_add = glib_idle_add
+        self._stop = threading.Event()
+        self._proc = None
+        self._thread: Optional[threading.Thread] = None
+        self._last_active = False
+        self._last_label: Optional[str] = None
+
+    # -- public API ---------------------------------------------------------
+    def start(self) -> bool:
+        """Start watching; returns False (with one log line) when `pactl` is missing."""
+        if not self._pactl_available():
+            _log("Call lights: pactl not found (PulseAudio/PipeWire-pulse CLI); "
+                 "call detection disabled")
+            return False
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="jbl-call-watch")
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        """Stop watching and terminate the `pactl subscribe` child."""
+        self._stop.set()
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    # -- internals ----------------------------------------------------------
+    @staticmethod
+    def _pactl_available() -> bool:
+        if shutil.which("pactl"):
+            return True
+        try:  # minimal PATHs can hide it from shutil.which
+            return subprocess.run(["pactl", "--version"], capture_output=True,
+                                  timeout=2).returncode == 0
+        except Exception:
+            return False
+
+    def _query_streams(self) -> Optional[list]:
+        """One `pactl list source-outputs` query; None when the query failed."""
+        try:
+            out = subprocess.run(["pactl", "list", "source-outputs"],
+                                 capture_output=True, text=True, timeout=2,
+                                 env=pactl_env())
+        except Exception:
+            return None
+        if out.returncode != 0:
+            return None
+        return parse_pactl_source_outputs(out.stdout)
+
+    def _evaluate(self) -> None:
+        """Recompute the call state from the live capture streams."""
+        streams = self._query_streams()
+        if streams is None:
+            return  # query failed: keep the last known state
+        calls = [s for s in streams
+                 if source_output_is_call(s, self.patterns, self.any_mic)]
+        active = bool(calls)
+        labels = sorted({call_app_label(s) for s in calls})
+        label = ", ".join(labels) if labels else None
+        if active == self._last_active and label == self._last_label:
+            return
+        self._last_active = active
+        self._last_label = label
+        _log(f"Call lights: {'call started' if active else 'call ended'}"
+             + (f" ({label})" if label else ""))
+        if self._glib_idle_add is not None:
+            try:
+                self._glib_idle_add(self.on_change, active, label)
+            except Exception:
+                pass
+        else:
+            self.on_change(active, label)
+
+
+    def _watch_subscription(self, proc) -> bool:
+        """Read `pactl subscribe` events until EOF / stop.
+
+        Returns True when at least one source-output event was seen (the audio
+        server went away afterwards -> caller retries), False when the stream
+        produced nothing usable (-> caller falls back to polling).
+        """
+        saw_output = False
+        deadline = None
+        while not self._stop.is_set():
+            timeout = 0.25
+            if deadline is not None:
+                timeout = max(0.0, min(timeout, deadline - time.monotonic()))
+            try:
+                ready, _, _ = select.select([proc.stdout], [], [], timeout)
+            except Exception:
+                ready = []
+            if ready:
+                try:
+                    line = proc.stdout.readline()
+                except Exception:
+                    line = ""
+                if not line:
+                    return saw_output
+                if "source-output" in line:
+                    saw_output = True
+                    deadline = time.monotonic() + CALL_CAPTURE_QUERY_DEBOUNCE
+                continue
+            if proc.poll() is not None:
+                return saw_output
+            if deadline is not None and time.monotonic() >= deadline:
+                deadline = None
+                self._evaluate()
+        return saw_output
+
+    def _poll_loop(self) -> None:
+        while not self._stop.is_set():
+            self._evaluate()
+            self._stop.wait(CALL_POLL_FALLBACK_SECONDS)
+
+    def _run(self) -> None:
+        # Initial query so a call already running at tray start is caught.
+        self._evaluate()
+        while not self._stop.is_set():
+            try:
+                proc = subprocess.Popen(
+                    ["pactl", "subscribe"], stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, text=True, bufsize=1,
+                    env=pactl_env())
+            except Exception as e:
+                _log(f"Call lights: pactl subscribe unavailable ({e}); "
+                     f"polling every {CALL_POLL_FALLBACK_SECONDS:.0f}s")
+                self._poll_loop()
+                return
+            self._proc = proc
+            subscribed = self._watch_subscription(proc)
+            self._proc = None
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            if self._stop.is_set():
+                return
+            if not subscribed:
+                _log("Call lights: pactl subscribe gave no events; "
+                     f"polling every {CALL_POLL_FALLBACK_SECONDS:.0f}s")
+                self._poll_loop()
+                return
+            # The audio server went away (PipeWire restart): retry after a pause.
+            self._stop.wait(2.0)
+            if not self._stop.is_set():
+                self._evaluate()
+
+
 class BatteryTrayApp:
-    def __init__(self, refresh_seconds: float, prefer_pyusb: bool, pyusb_detach: bool, numeric_icon: bool = True, enable_controls: bool = False, notifications: bool = True, notify_mute: bool = False, lighting_delay: float = LIGHT_SET_DELAY, lighting_reset_segments: int = LIGHT_RESET_SEGMENTS, lights_off_threshold: int = LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT):
+    def __init__(self, refresh_seconds: float, prefer_pyusb: bool, pyusb_detach: bool, numeric_icon: bool = True, enable_controls: bool = False, notifications: bool = True, notify_mute: bool = False, lighting_delay: float = LIGHT_SET_DELAY, lighting_reset_segments: int = LIGHT_RESET_SEGMENTS, lights_off_threshold: int = LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT, call_lights: bool = False, call_color: tuple = CALL_LIGHT_COLOR, call_apps: Optional[tuple] = None, call_any_mic: bool = False, call_hangover: float = CALL_HANGOVER_SECONDS, call_lights_only: bool = False, call_lights_keep_off: bool = False, call_lights_min_battery: int = 0):
         self.refresh_seconds = max(0.2, refresh_seconds)
         self.prefer_pyusb = prefer_pyusb
 
@@ -1876,6 +2221,30 @@ class BatteryTrayApp:
         self._lighting_mode: Optional[int] = None
         # Lighting Editor window state (None while closed; dict while open).
         self._lighting_editor: Optional[dict] = None
+
+        # In-call lights (opt-in --call-lights): the headset lights up in
+        # call_color while a call app captures the microphone and goes back to
+        # the snapshot taken at call start when the call ends (see
+        # docs/RGB_Lighting.md). `_call_suspended` = the user toggled the
+        # lights off during this call; `_call_suppressed` = the in-call color
+        # was never applied for this call (keep-off / min-battery / no reader).
+        self.call_lights = bool(call_lights)
+        self.call_color = tuple(call_color) if call_color else CALL_LIGHT_COLOR
+        self.call_apps = tuple(call_apps) if call_apps else DEFAULT_CALL_APP_PATTERNS
+        self.call_any_mic = bool(call_any_mic)
+        self.call_hangover = max(0.0, float(call_hangover))
+        self.call_lights_only = bool(call_lights_only)
+        self.call_lights_keep_off = bool(call_lights_keep_off)
+        self.call_lights_min_battery = max(0, min(100, int(call_lights_min_battery)))
+        self._call_active = False
+        self._call_app: Optional[str] = None
+        self._call_restore: Optional[dict] = None
+        self._call_suspended = False
+        self._call_suppressed = False
+        self._call_leave_source = 0
+        self._call_only_idle_off_done = False
+        self._reapply_call_lights_after_refresh = False
+        self.call_monitor: Optional[CallMonitor] = None
 
         # Desktop notifications (low battery, dongle connect/disconnect;
         # mute changes only with --notify-mute) + battery history/estimate.
@@ -1943,6 +2312,10 @@ class BatteryTrayApp:
         # Periodic updates
         self.GLib.timeout_add(int(self.refresh_seconds * 1000), self._tick)
         self._watch_system_sleep()
+
+        # In-call lights: watch microphone capture streams (opt-in --call-lights).
+        if self.call_lights:
+            self._start_call_monitor()
 
     def _watch_system_sleep(self) -> None:
         """QuantumENGINE re-reads the headset state on PC wake; do the same via logind."""
@@ -2121,6 +2494,12 @@ class BatteryTrayApp:
         self._menu_auto_lights_off_item.set_sensitive(False)
         advanced_menu.append(self._menu_auto_lights_off_item)
 
+        # In-call lights status row (only when --call-lights is active).
+        if getattr(self, "call_lights", False):
+            self._menu_call_lights_item = self.Gtk.MenuItem(label="Call lights: --")
+            self._menu_call_lights_item.set_sensitive(False)
+            advanced_menu.append(self._menu_call_lights_item)
+
         if self.enable_controls:
             # State-changing controls (opt-in via --enable-controls), grouped
             # like QuantumENGINE: Audio, Lighting, Power.
@@ -2215,6 +2594,21 @@ class BatteryTrayApp:
             _log(f"ANC set to {StatusSample.ANC_NAMES.get(nxt, nxt)} (feature 0x46)")
             self._render()
 
+    def _write_lights_state(self, on: bool, reason: str = "") -> bool:
+        """Send the lights on/off command (0x4b) and verify via the 0x4a read-back."""
+        reader = self.hidraw_reader
+        if reader is None:
+            return False
+        if not reader.send_feature(0x4B, 1 if on else 0):
+            return False
+        self._lights_on = on
+        state = reader.read_feature(0x4A, 2)
+        echoed = state[1] if state and len(state) > 1 else None
+        _log(f"Lights {'on' if on else 'off'} (feature 0x4b"
+             + (f", {reason}" if reason else "")
+             + f"; read-back 0x4a: {echoed})")
+        return True
+
     def _toggle_lights(self) -> None:
         if self.hidraw_reader is None:
             return
@@ -2229,11 +2623,20 @@ class BatteryTrayApp:
                 self._lighting_abort = True
                 self._lighting_pending = None
                 _log("Lights: aborting the in-flight lighting write (lights off requested)")
-        if self.hidraw_reader.send_feature(0x4B, 1 if new_state else 0):
-            self._lights_on = new_state
-            state = self.hidraw_reader.read_feature(0x4A, 2)
-            echoed = state[1] if state and len(state) > 1 else None
-            _log(f"Lights {'on' if new_state else 'off'} (feature 0x4b; read-back 0x4a: {echoed})")
+        if (getattr(self, "_call_active", False)
+                and not getattr(self, "_call_suppressed", False)
+                and getattr(self, "_call_restore", None) is not None):
+            # In a call the manual toggle yields to the user for this call:
+            # off suspends the in-call color, on brings it back (the dongle
+            # still holds the in-call table and applies it on the off->on edge).
+            was_suspended = self._call_suspended
+            self._call_suspended = not new_state
+            if self._call_suspended and not was_suspended:
+                _log("Call lights: lights turned off during the call; "
+                     "in-call color yielded for this call")
+            elif not self._call_suspended and was_suspended:
+                _log("Call lights: lights turned back on during the call")
+        if self._write_lights_state(new_state):
             self._render()
 
     def _set_sidetone(self, value: int) -> None:
@@ -2429,13 +2832,25 @@ class BatteryTrayApp:
         if editor is None:
             return
         table = self._lighting_editor_read_table()
-        tempo = self._lighting_editor_selected_tempo()
+        tempo = _clamp_light_tempo(self._lighting_editor_selected_tempo())
         mode = self._lighting_editor_selected_mode()
-        self._lighting_tempo = _clamp_light_tempo(tempo)
-        self._lighting_mode = None if mode is None else _clamp_light_mode(mode)
+        mode = None if mode is None else _clamp_light_mode(mode)
+        if (getattr(self, "_call_active", False)
+                and getattr(self, "_call_restore", None) is not None
+                and not getattr(self, "_call_suppressed", False)):
+            # A call is showing the in-call color: keep it until the call ends
+            # and apply the edit when restoring (the edit becomes the target).
+            self._call_restore["table"] = {el: [tuple(c) for c in table.get(el) or [(0, 0, 0)]]
+                                           for el in LIGHT_ELEMENTS}
+            self._call_restore["tempo"] = tempo
+            self._call_restore["mode"] = mode
+            _log("Call lights: edit saved for after the call (in-call color stays)")
+            return
+        self._lighting_tempo = tempo
+        self._lighting_mode = mode
         self._set_lighting(table)
 
-    def _set_lighting(self, table: dict) -> None:
+    def _set_lighting(self, table: dict, end_lights_off: bool = False) -> None:
         """Write a per-element lighting table (logo + ring; each a list of
         LIGHT_SEGMENTS colors) to the device.
 
@@ -2450,12 +2865,19 @@ class BatteryTrayApp:
         table, write the final table, lights back on (the table applies on
         the off->on transition). There is no read-back for the table, so
         nothing is tracked between restarts.
+
+        `end_lights_off` (call lights): the burst commits lights ON, so the
+        worker turns the lights back off right after the last burst when the
+        restore target was "lights off" (same 0x4b 00 + 0x4a read-back as the
+        manual toggle, but sequenced inside the burst worker so no other
+        lighting op can interleave).
         """
         if self.hidraw_reader is None:
             return
         table = {el: [tuple(c) for c in table.get(el) or [(0, 0, 0)]]
                  for el in LIGHT_ELEMENTS}
         self._lighting_table = table
+        self._lighting_end_lights_off = bool(end_lights_off)
         if self._lighting_busy:
             self._lighting_pending = table
             _log("Lighting: change in progress; queueing the new table")
@@ -2477,6 +2899,10 @@ class BatteryTrayApp:
                     self._lighting_abort = False  # explicit new table
                     self._lighting_table = nxt
                     pending = nxt
+                if self._lighting_end_lights_off and not self._lighting_abort:
+                    self._lighting_end_lights_off = False
+                    if self._write_lights_state(False, "call lights restore"):
+                        self.GLib.idle_add(self._render)
             except Exception as e:  # never take the tray down
                 _log(f"Lighting: error applying table: {e}")
             finally:
@@ -2594,6 +3020,161 @@ class BatteryTrayApp:
             _log(f"Lighting: lights-on commit not confirmed "
                  f"(attempt {attempt + 1}/{retries}, read-back 0x4a={echoed})")
         return False
+
+    # -- In-call lights (opt-in --call-lights; see docs/RGB_Lighting.md) ------
+
+    def _start_call_monitor(self) -> None:
+        """Start watching microphone capture streams for call apps."""
+        monitor = CallMonitor(self._on_call_state, patterns=self.call_apps,
+                              any_mic=self.call_any_mic,
+                              glib_idle_add=self.GLib.idle_add)
+        if not monitor.start():
+            return
+        self.call_monitor = monitor
+        color_hex = "%02x%02x%02x" % tuple(self.call_color)
+        _log(f"Call lights: watching microphone capture streams (color=#{color_hex}"
+             + (", only in calls" if self.call_lights_only else "")
+             + (", any app" if self.call_any_mic else "")
+             + (f", keep-off" if self.call_lights_keep_off else "")
+             + (f", min battery {self.call_lights_min_battery}%"
+                if self.call_lights_min_battery > 0 else "")
+             + ")")
+
+    def _on_call_state(self, active: bool, label: Optional[str]) -> None:
+        """CallMonitor callback (GTK main loop): a call started or ended."""
+        if not getattr(self, "call_lights", False):
+            return
+        if active:
+            self._call_app = label or "call"
+            self._cancel_call_leave()
+            if not self._call_active:
+                self._call_active = True
+                self._enter_call_mode()
+            self._render()
+            return
+        if not self._call_active:
+            return
+        self._schedule_call_leave()
+
+    def _cancel_call_leave(self) -> None:
+        if self._call_leave_source:
+            try:
+                self.GLib.source_remove(self._call_leave_source)
+            except Exception:
+                pass
+            self._call_leave_source = 0
+
+    def _schedule_call_leave(self) -> None:
+        """Restore after the hangover so a reconnect does not flicker the lights."""
+        self._cancel_call_leave()
+        if self.call_hangover <= 0:
+            self._leave_call_mode()
+            return
+        self._call_leave_source = self.GLib.timeout_add(
+            int(self.call_hangover * 1000), self._call_leave_timeout)
+
+    def _call_leave_timeout(self):
+        self._call_leave_source = 0
+        self._leave_call_mode()
+        return False
+
+    def _call_lights_label(self) -> str:
+        """Status text for the Advanced row / tooltip."""
+        if self._call_active:
+            state = "suppressed" if self._call_suppressed else "red"
+            return f"{state} ({self._call_app or 'call'})"
+        mode = "only in calls" if self.call_lights_only else "enabled"
+        return f"{mode} (idle)"
+
+    def _enter_call_mode(self) -> None:
+        """A call started: snapshot the lighting state and switch to call_color.
+
+        The snapshot is the session state the tray already tracks (table,
+        tempo, mode, lights on/off) - there is no color read-back on the 810,
+        so a tray restart mid-call restores the session default. The in-call
+        color turns the lights ON even when they were off (manual off or the
+        low-battery auto lights-off); --call-lights-keep-off and
+        --call-lights-min-battery opt out of that.
+        """
+        self._call_suspended = False
+        self._call_suppressed = False
+        if self.hidraw_reader is None:
+            _log("Call lights: no hidraw reader; in-call color skipped")
+            self._call_suppressed = True
+            return
+        battery = self.last_sample.percent if self.last_sample else None
+        if self.call_lights_keep_off and self._lights_on is False:
+            _log("Call lights: lights are off and --call-lights-keep-off is set; "
+                 "staying dark")
+            self._call_suppressed = True
+            return
+        if (self.call_lights_min_battery > 0 and battery is not None
+                and battery <= self.call_lights_min_battery):
+            _log(f"Call lights: battery {battery}% <= "
+                 f"{self.call_lights_min_battery}%; staying dark")
+            self._call_suppressed = True
+            return
+        self._call_restore = {
+            "table": {el: [tuple(c) for c in self._lighting_table.get(el) or [(0, 0, 0)]]
+                      for el in LIGHT_ELEMENTS},
+            "tempo": self._lighting_tempo,
+            "mode": self._lighting_mode,
+            "lights_on": self._lights_on,
+        }
+        color_hex = "%02x%02x%02x" % tuple(self.call_color)
+        _log(f"Call lights: call started ({self._call_app or 'call'}); "
+             f"lights #{color_hex} (Solid)")
+        self._lighting_tempo = LIGHT_TEMPO
+        self._lighting_mode = CALL_LIGHT_MODE
+        self._set_lighting(build_call_lighting_table(self.call_color))
+
+    def _leave_call_mode(self) -> None:
+        """Call ended: restore the snapshot (table + tempo + mode + lights state)."""
+        self._call_active = False
+        self._cancel_call_leave()
+        snapshot = self._call_restore
+        self._call_restore = None
+        app = self._call_app
+        self._call_app = None
+        suppressed = self._call_suppressed
+        suspended = self._call_suspended
+        self._call_suppressed = False
+        self._call_suspended = False
+        if suppressed or snapshot is None:
+            _log(f"Call lights: call ended ({app or 'call'}); nothing to restore")
+            self._render()
+            return
+        if self.hidraw_reader is None:
+            _log("Call lights: call ended but no hidraw reader; restore skipped")
+            self._render()
+            return
+        want_on = bool(snapshot.get("lights_on"))
+        if self.call_lights_only or suspended:
+            # --call-lights-only keeps the headset dark while idle; a manual
+            # lights-off during the call also stays off after it.
+            want_on = False
+        _log(f"Call lights: call ended ({app or 'call'}); restoring the previous "
+             f"lighting (lights {'on' if want_on else 'off'})")
+        self._lighting_tempo = snapshot["tempo"]
+        self._lighting_mode = snapshot["mode"]
+        # The burst commits lights ON (the table applies on the off->on
+        # transition); end_lights_off turns them off again inside the worker.
+        self._set_lighting(snapshot["table"], end_lights_off=not want_on)
+
+    def _reapply_call_lights(self) -> None:
+        """Re-assert the in-call color after a headset power cycle / re-attach.
+
+        The dongle keeps the color table, but the lights state and the
+        lighting "armed" state do not survive a headset power cycle.
+        """
+        if not getattr(self, "call_lights", False):
+            return
+        if not self._call_active or self._call_suppressed or self.hidraw_reader is None:
+            return
+        _log("Call lights: re-applying the in-call color after a headset refresh")
+        self._lighting_tempo = LIGHT_TEMPO
+        self._lighting_mode = CALL_LIGHT_MODE
+        self._set_lighting(build_call_lighting_table(self.call_color))
 
     def _open_lighting_editor(self) -> None:
         """Open the Lighting Editor window (or present the existing one)."""
@@ -2993,19 +3574,28 @@ class BatteryTrayApp:
         editor = getattr(self, "_lighting_editor", None)
         if editor is None:
             return
+        table = self._lighting_table
+        tempo, mode = self._lighting_tempo, self._lighting_mode
+        restore = getattr(self, "_call_restore", None)
+        if getattr(self, "_call_active", False) and restore is not None:
+            # During a call the live state is the in-call color: populate the
+            # editor from the restore target so an edit is not seeded with red.
+            table = restore.get("table") or table
+            tempo = restore.get("tempo", tempo)
+            mode = restore.get("mode", mode)
         editor["loading"] = True
         try:
             for el in LIGHT_ELEMENTS:
-                colors = list(self._lighting_table.get(el) or [(0, 0, 0)] * LIGHT_SEGMENTS)
+                colors = list(table.get(el) or [(0, 0, 0)] * LIGHT_SEGMENTS)
                 for idx in range(LIGHT_SEGMENTS):
                     r, g, b = colors[idx % len(colors)]
                     btn = editor["color_buttons"].get((el, idx))
                     if btn is not None:
                         btn.set_rgba(self.Gdk.RGBA(r / 255.0, g / 255.0, b / 255.0, 1.0))
             for value, rb in editor["mode_radios"].items():
-                rb.set_active(value == self._lighting_mode)
+                rb.set_active(value == mode)
             for value, rb in editor["speed_radios"].items():
-                rb.set_active(value == self._lighting_tempo)
+                rb.set_active(value == tempo)
             self._lighting_editor_update_speed_sensitive()
             self._lighting_editor_load_auto_lights_state(editor)
         finally:
@@ -3196,6 +3786,11 @@ class BatteryTrayApp:
         return False
 
     def _quit(self):
+        try:
+            if getattr(self, "call_monitor", None) is not None:
+                self.call_monitor.stop()
+        except Exception:
+            pass
         try:
             if self.hidraw_reader:
                 self.hidraw_reader.close()
@@ -3414,6 +4009,9 @@ class BatteryTrayApp:
             _log("Headset power-on marker: scheduling one state refresh")
         if self.hidraw_reader is not None:
             self.hidraw_reader._armed_at = 0.0
+        if getattr(self, "_call_active", False):
+            # Re-assert the in-call color once the refresh round has run.
+            self._reapply_call_lights_after_refresh = True
 
     def _force_refresh(self):
         sample, _mute, status = self._read_all_once()
@@ -3492,6 +4090,15 @@ class BatteryTrayApp:
             return False
         self._lights_off_fired = True
         self._lights_on = False
+        if getattr(self, "_call_active", False) and not getattr(self, "_call_suppressed", False):
+            # The battery guard wins over the in-call color: it yields for the
+            # rest of this call, and the restore at call end keeps the lights
+            # off (the snapshot's lights_on is updated accordingly).
+            self._call_suspended = True
+            restore = getattr(self, "_call_restore", None)
+            if restore is not None:
+                restore["lights_on"] = False
+            _log("Call lights: low-battery lights-off wins; in-call color yielded")
         state = self.hidraw_reader.read_feature(0x4A, 2)
         echoed = state[1] if state and len(state) > 1 else None
         _log(f"Low-battery lights-off: battery {percent}% <= {threshold}%, "
@@ -3587,6 +4194,18 @@ class BatteryTrayApp:
                         needs_render = True
             except Exception:
                 pass
+
+        # Call lights: re-assert the in-call color after the power-on refresh
+        # round (the lights state and the lighting arming do not survive a
+        # headset power cycle / dongle re-attach).
+        if (self._reapply_call_lights_after_refresh and not self._lighting_busy
+                and self.hidraw_reader is not None):
+            self._reapply_call_lights_after_refresh = False
+            if self._call_active and not self._call_suppressed:
+                try:
+                    self._reapply_call_lights()
+                except Exception:
+                    pass
         
         # Light mic-only read-back in case a mute event was missed.
         if (self.hidraw_reader is not None and not self._lighting_busy
@@ -3623,6 +4242,22 @@ class BatteryTrayApp:
                     needs_render = True
             except Exception:
                 pass
+        # Call lights (--call-lights-only): idle means lights off. One-shot as
+        # soon as the reader works - a call in progress keeps the lights on,
+        # and a manual lights-on while idle is respected until the next call
+        # ends (startup + call transitions only, no fighting the user).
+        if (self.call_lights and self.call_lights_only
+                and not self._call_only_idle_off_done
+                and self.hidraw_reader is not None and not self._lighting_busy
+                and not self._call_active and self.last_sample is not None):
+            self._call_only_idle_off_done = True
+            if self._lights_on is not False:
+                _log("Call lights: lights only in calls -> turning the idle lights off")
+                try:
+                    if self._write_lights_state(False, "call lights only"):
+                        needs_render = True
+                except Exception:
+                    pass
         # Always render, but force update if something changed
         if needs_render or (battery_sample is not None and self._last_label == "--%"):
             self._last_label = None  # Force label update
@@ -3752,6 +4387,9 @@ class BatteryTrayApp:
                     f"Auto lights off: at {threshold}%" if threshold > 0
                     else "Auto lights off: disabled"
                 )
+            if getattr(self, "_menu_call_lights_item", None) is not None:
+                self._menu_call_lights_item.set_label(
+                    f"Call lights: {self._call_lights_label()}")
             if getattr(self, "_sidetone_menu_item", None) is not None:
                 # Grey out the sidetone control while muted (mirrors the
                 # QuantumENGINE behaviour of disabling sidetone on mute).
@@ -3782,6 +4420,10 @@ class BatteryTrayApp:
             apo_status = StatusSample.AUTO_POWER_OFF_NAMES.get(self._auto_power_off) if self._auto_power_off is not None else "--"
             auto_lights_off_status = (f"at {self.lights_off_threshold}%"
                                       if getattr(self, "lights_off_threshold", 0) > 0 else "disabled")
+            call_lights_status = (self._call_lights_label()
+                                  if getattr(self, "call_lights", False) else None)
+            call_lights_line = (f"Call lights: {call_lights_status}\n"
+                                if call_lights_status else "")
             est_line = f"{est_tip}\n" if est_tip else ""
             charging = getattr(self, "_charging_inferred", None)
             charging_status = ("yes (inferred)" if charging is True
@@ -3793,6 +4435,7 @@ class BatteryTrayApp:
                    f"Game/Chat mix: {mix_status}\n"
                    f"Lights: {lights_status}\n"
                    f"Auto lights off: {auto_lights_off_status}\n"
+                   f"{call_lights_line}"
                    f"Sidetone: {sidetone_status}\n"
                    f"Auto power off: {apo_status}\n"
                    f"{est_line}"
@@ -3903,7 +4546,69 @@ def main() -> int:
         "device state via feature report 0x4b and is independent of "
         "--enable-controls." % LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT,
     )
+    parser.add_argument(
+        "--call-lights",
+        action="store_true",
+        help="Turn the headset lights in --call-color while a call app "
+        "(Discord, Zoom, Teams, Slack, ...) captures the microphone and "
+        "restore the previous lighting when the call ends. Opt-in; changes "
+        "device state via the RGB feature reports (0x4c/0x4d/0x4b).",
+    )
+    parser.add_argument(
+        "--call-color",
+        default="ff0000",
+        metavar="RRGGBB",
+        help="In-call light color (default: ff0000 = bright red).",
+    )
+    parser.add_argument(
+        "--call-apps",
+        default=None,
+        metavar="PATTERNS",
+        help="Comma-separated app-name substrings that count as a call "
+             "(replaces the built-in list: %s)."
+             % ", ".join(DEFAULT_CALL_APP_PATTERNS),
+    )
+    parser.add_argument(
+        "--call-any-mic",
+        action="store_true",
+        help="Count any app capturing the microphone as a call "
+        "(--call-apps is then ignored).",
+    )
+    parser.add_argument(
+        "--call-hangover",
+        type=float,
+        default=CALL_HANGOVER_SECONDS,
+        metavar="SEC",
+        help="Seconds to wait after the last call capture stream disappears "
+             "before restoring the lighting (default: %.0f)."
+             % CALL_HANGOVER_SECONDS,
+    )
+    parser.add_argument(
+        "--call-lights-only",
+        action="store_true",
+        help="Keep the lights off while idle and only turn them on (in the "
+        "in-call color) during a call. A manual lights-on while idle is "
+        "respected until the next call ends.",
+    )
+    parser.add_argument(
+        "--call-lights-keep-off",
+        action="store_true",
+        help="Never turn the lights on for a call: only recolor red when they "
+        "happen to be on (strict power saving).",
+    )
+    parser.add_argument(
+        "--call-lights-min-battery",
+        type=lambda s: max(0, min(100, int(s, 0))),
+        default=0,
+        metavar="PERCENT",
+        help="Do not light the in-call color at or below PERCENT battery "
+        "(default: 0 = no guard).",
+    )
     args = parser.parse_args()
+
+    call_apps = None
+    if args.call_apps:
+        call_apps = tuple(p.strip() for p in args.call_apps.split(",") if p.strip())
 
     app = BatteryTrayApp(
         refresh_seconds=args.refresh,
@@ -3916,6 +4621,14 @@ def main() -> int:
         lighting_delay=args.lighting_delay,
         lighting_reset_segments=args.lighting_reset_segments,
         lights_off_threshold=args.auto_lights_off,
+        call_lights=args.call_lights,
+        call_color=parse_call_color(args.call_color),
+        call_apps=call_apps,
+        call_any_mic=args.call_any_mic,
+        call_hangover=args.call_hangover,
+        call_lights_only=args.call_lights_only,
+        call_lights_keep_off=args.call_lights_keep_off,
+        call_lights_min_battery=args.call_lights_min_battery,
     )
     app.run()
     return 0

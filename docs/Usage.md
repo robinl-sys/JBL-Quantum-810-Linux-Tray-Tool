@@ -36,6 +36,7 @@ python3 ./jbl_quantum_810_tray.py --no-notifications  # disable desktop notifica
 python3 ./jbl_quantum_810_tray.py --notify-mute      # also notify on mute changes
 python3 ./jbl_quantum_810_tray.py --enable-controls  # menu controls: ANC/lights/sidetone/RGB
 python3 ./jbl_quantum_810_tray.py --auto-lights-off 15  # auto lights-off threshold (default 15, 0 disables)
+python3 ./jbl_quantum_810_tray.py --call-lights       # red lights during Discord/Zoom/... calls
 ```
 
 | Flag | Meaning |
@@ -46,6 +47,14 @@ python3 ./jbl_quantum_810_tray.py --auto-lights-off 15  # auto lights-off thresh
 | `--numeric-icon` / `--no-numeric-icon` | Custom SVG badge with the percentage (default) / native themed battery icon. |
 | `--enable-controls` | Add the manual state-changing controls to the menu (ANC cycle, lights toggle, sidetone, auto power off, RGB lighting). |
 | `--auto-lights-off PERCENT` | Automatically turn the lights off once when the battery drops to `PERCENT` or below (default `15`, `0` disables). Independent of `--enable-controls`. |
+| `--call-lights` | Turn the lights in `--call-color` while a call app captures the microphone and restore the previous lighting when the call ends (opt-in; changes device state). See "In-call lights" below. |
+| `--call-color RRGGBB` | In-call light color (default `ff0000` = bright red). |
+| `--call-apps PATTERNS` | Comma-separated app-name substrings that count as a call; replaces the built-in allowlist (`discord, zoom, teams, slack, signal, telegram, skype, mumble, teamspeak, ts3, jitsi, element, whatsapp`). |
+| `--call-any-mic` | Count any app capturing the microphone as a call (`--call-apps` is then ignored). |
+| `--call-hangover SEC` | Seconds to wait after the last call capture stream disappears before restoring (default `5`). |
+| `--call-lights-only` | Keep the lights off while idle; only turn them on (in the in-call color) during a call. A manual lights-on while idle is respected until the next call ends. |
+| `--call-lights-keep-off` | Never turn the lights on for a call - only recolor red when they happen to be on (strict power saving). |
+| `--call-lights-min-battery PERCENT` | Do not light the in-call color at or below `PERCENT` battery (default `0` = no guard). |
 | `--lighting-delay SEC` | Pause between lighting SET reports (default `0.01`). Raise it if color mixing reappears, lower it for snappier changes. |
 | `--lighting-reset-segments N` | Lighting clearing pass: segments per element before the final 5-segment table (default `5`, clamped 1..5, `0` disables). Never send more than 5 - higher counts wedge the lighting MCU. |
 | `--no-notifications` | Disable desktop notifications (low battery, dongle connect/disconnect, auto lights-off). |
@@ -71,6 +80,75 @@ reports the action (`Battery is at 14% (auto lights-off threshold 15%).`).
 - On a failed send the tray retries on the next tick instead of giving up.
 - Works **without** `--enable-controls` (it changes device state via feature
   report `0x4b`); set `--auto-lights-off 0` to disable it.
+
+## In-call lights (Discord / Zoom / Teams / Slack / ...)
+
+With `--call-lights` the headset shows a **solid bright red** (both elements,
+`--call-color`, default `ff0000`, mode `Solid`) while a call is in progress and
+goes back to the previous color, speed, mode **and lights on/off state** when
+the call ends. Works without `--enable-controls` (it changes device state via
+the RGB feature reports `0x4c`/`0x4d`/`0x4b`).
+
+```bash
+python3 ./jbl_quantum_810_tray.py --call-lights                    # red during calls
+python3 ./jbl_quantum_810_tray.py --call-lights --call-lights-only # lights ONLY in calls
+python3 ./jbl_quantum_810_tray.py --call-lights --call-any-mic     # any mic capture counts
+python3 ./jbl_quantum_810_tray.py --call-lights --call-apps discord,zoom,brave
+```
+
+### How a call is detected
+
+The audio stack, not the app: `pactl subscribe` (event-driven) plus
+`pactl list source-outputs` (PulseAudio or PipeWire-pulse - both installed with
+the desktop audio stack, no pip packages). Every call app holds a microphone
+capture stream for the whole call, even while self-muted:
+
+- `Corked: yes` streams (opened but paused, e.g. a page that released the mic)
+  are ignored, as is a `State:` that is not `RUNNING`.
+- The allowlist (case-insensitive substrings) is matched against
+  `application.name`, `application.process.binary`, `media.name`, `media.role`,
+  `node.name`, `node.description` and `client.name`:
+  `discord, zoom, teams, slack, signal, telegram, skype, mumble, teamspeak, ts3,
+  jitsi, element, whatsapp`. Browsers are **not** in the list (a browser tab
+  capturing audio is not necessarily a call): add them with `--call-apps` for
+  Meet / Discord web / Teams web, or use `--call-any-mic`.
+- Not sure what your apps report? `python3 tools/call_probe.py --watch` prints
+  every live capture stream with the parsed names and whether it would count -
+  the tray and the probe share the same parser/allowlist code.
+- If `pactl` is missing the feature logs one line and stays off; if
+  `pactl subscribe` is unavailable it falls back to polling every 3 s; a PipeWire
+  restart re-subscribes automatically.
+
+### Restore and priority rules
+
+- The tray snapshots table + speed + mode + lights on/off at call start.
+- A call turns the lights **on** even when they were off (manual off or the
+  low-battery auto lights-off).
+- After the last call stream disappears the restore runs after the **hangover**
+  (`--call-hangover`, default 5 s) so a Discord reconnect / device switch does
+  not flicker the lights.
+- `--call-lights-only`: the lights stay off while idle (one-shot at startup,
+  then only call transitions; a manual "Lights: turn on" while idle is respected
+  until the next call ends).
+- `--call-lights-keep-off`: never turns the lights on for a call.
+- `--call-lights-min-battery PERCENT`: skips the in-call color at/below the level.
+- A manual lights-off **during** a call yields the in-call color for that call;
+  the restore at the end keeps the lights off.
+- The low-battery auto lights-off (`--auto-lights-off`) always wins: if it fires
+  during a call the in-call color is dropped and stays off after the call.
+- A Lighting Editor edit during a call only updates the restore target (the
+  in-call color stays until the call ends).
+- After a headset power cycle / dongle re-attach the in-call color is re-applied
+  with the next state refresh round.
+- The Advanced submenu shows `Call lights: enabled (idle)` /
+  `only in calls (idle)` / `red (Discord)` / `suppressed (Discord)` when the
+  feature is on.
+
+**Caveats**: the 810 has no color read-back, so the restore uses the in-session
+state - restarting the tray mid-call restores the session default (factory
+table) at call end. The lighting burst takes ~0.5 s plus the >= 1 s burst gap
+(and the arming GET round if the 60 s arm TTL expired), so red appears within
+~1-2 s of joining the call.
 
 ## Menu overview
 
@@ -98,7 +176,8 @@ Without `--enable-controls` the two quick action rows are omitted.
 - **Status rows** (disabled info items; no duplicates of the quick popup's
   battery / charging / mic / game-chat rows, and no serial - that lives in the
   Lighting Editor): `Last update: 3s ago`, `Est. remaining: ...`, `ANC`,
-  `Lights`, `Sidetone`, `Auto power off`, `Auto lights off`. While charging the
+  `Lights`, `Sidetone`, `Auto power off`, `Auto lights off` (plus
+  `Call lights: ...` with `--call-lights`). While charging the
   estimate row stays `Est. remaining: --` (charging is only shown in the quick
   popup, never in Advanced).
 - **Audio** (`--enable-controls`): **Cycle ANC** + **Sidetone** radio group

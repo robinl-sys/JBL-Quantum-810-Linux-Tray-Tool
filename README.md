@@ -37,6 +37,10 @@
   set sidetone, auto power off and a dedicated **Lighting Editor** window (presets,
   per-segment logo/ring colors, live preview, mode/speed), neatly grouped in an
   **Advanced** submenu modelled after QuantumENGINE.
+- 📞 **In-call red lights** (`--call-lights`) - while Discord, Zoom, Teams, Slack
+  (or another allowed app) is capturing the microphone, the lights switch to a
+  solid bright red and go back to the previous color/state when the call ends.
+  `--call-lights-only` keeps the headset dark otherwise (lights only in calls).
 - 🎨 **Hand-editable SVG assets** - tray badge template and menu icons live as plain
   SVG files in [`assets/`](assets/README.md), no Python needed to restyle them.
 - 🖥️ **Tested on KDE Plasma and GNOME**.
@@ -125,6 +129,37 @@ You can also bake the flag into your login service: `./install.sh --auto-lights-
 With `--enable-controls` you can toggle the feature and adjust the threshold
 from 5 % to 25 % (5 % steps) right inside the **Lighting Editor** window.
 This feature works without `--enable-controls`. Details: [`docs/Usage.md`](docs/Usage.md).
+
+## 📞 In-call red lights
+
+While a call app captures the microphone, the headset lights up **solid bright
+red** and goes back to the previous color and lights state once the call ends:
+
+```bash
+python3 ./jbl_quantum_810_tray.py --call-lights            # red during calls
+python3 ./jbl_quantum_810_tray.py --call-lights --call-lights-only  # lights ONLY in calls
+python3 ./jbl_quantum_810_tray.py --call-lights --call-color ff8800  # other in-call color
+```
+
+- **Detection** is the audio stack itself (`pactl subscribe` + `pactl list
+  source-outputs`, PulseAudio or PipeWire-pulse): Discord, Zoom, Teams, Slack,
+  Signal, Telegram, … hold a capture stream for the whole call, even while
+  self-muted. The built-in allowlist is `discord, zoom, teams, slack, signal,
+  telegram, skype, mumble, teamspeak, ts3, jitsi, element, whatsapp`; replace it
+  with `--call-apps NAME1,NAME2` (e.g. browsers for Meet/Discord web) or count
+  any capture stream with `--call-any-mic`. Check what your apps report with
+  `python3 tools/call_probe.py --watch`.
+- **Restore**: the tray snapshots table + speed + mode + lights on/off at call
+  start and restores them after a 5 s hangover (`--call-hangover`). A call turns
+  the lights on even when they were off; `--call-lights-only` keeps them off
+  while idle, `--call-lights-keep-off` never turns them on, and
+  `--call-lights-min-battery PERCENT` skips the red at low battery. The
+  low-battery auto lights-off always wins over the in-call color, and a manual
+  lights-off during a call is respected.
+- **Limit**: the 810 has no color read-back, so restoring works from the
+  in-session state - restarting the tray mid-call restores the session default.
+
+Details: [`docs/RGB_Lighting.md`](docs/RGB_Lighting.md) and [`docs/Usage.md`](docs/Usage.md).
 
 ## 🎛️ Optional headset controls
 

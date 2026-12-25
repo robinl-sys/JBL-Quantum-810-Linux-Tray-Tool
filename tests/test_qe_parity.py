@@ -896,6 +896,427 @@ check("Lighting Editor: populated with a known serial on open",
       app6._lighting_editor["serial_label"].label == "Serial: SN-123")
 app6._close_lighting_editor()
 
+# --- In-call lights: capture-stream parsing + app allowlist ---------------------------------
+PACTL_OUTPUT = (
+    "Source Output #57\n"
+    "\tDriver: PipeWire\n"
+    "\tClient: 56\n"
+    "\tSource: 42\n"
+    "\tCorked: no\n"
+    "\tProperties:\n"
+    '\t\tapplication.name = "Discord"\n'
+    '\t\tapplication.process.binary = "Discord"\n'
+    '\t\tmedia.name = "record"\n'
+    '\t\tmedia.role = "Phone"\n'
+    "\n"
+    "Source Output #58\n"
+    "\tDriver: PipeWire\n"
+    "\tClient: 60\n"
+    "\tSource: 42\n"
+    "\tCorked: yes\n"
+    "\tProperties:\n"
+    '\t\tapplication.name = "ZOOM VoiceEngine"\n'
+    '\t\tmedia.name = "record"\n'
+    "\n"
+    "Source Output #59\n"
+    "\tDriver: PipeWire\n"
+    "\tClient: 61\n"
+    "\tSource: 42\n"
+    "\tCorked: no\n"
+    "\tProperties:\n"
+    '\t\tapplication.name = "mpv"\n'
+    '\t\tmedia.name = "audio capture"\n'
+)
+streams = m.parse_pactl_source_outputs(PACTL_OUTPUT)
+check("pactl parse: 3 streams with app/role/corked/client fields",
+      len(streams) == 3
+      and streams[0]["props"]["application.name"] == "Discord"
+      and streams[0]["props"]["media.role"] == "Phone"
+      and streams[0]["corked"] is False and streams[0]["client"] == "56"
+      and streams[1]["corked"] is True
+      and streams[2]["props"]["application.name"] == "mpv")
+check("pactl parse: empty output yields no streams",
+      m.parse_pactl_source_outputs("") == [] and m.parse_pactl_source_outputs(None) == [])
+check("call allowlist: Discord capture stream counts as a call",
+      m.source_output_is_call(streams[0]) is True and m.call_app_label(streams[0]) == "Discord")
+check("call allowlist: corked Zoom stream is ignored",
+      m.source_output_is_call(streams[1]) is False)
+check("call allowlist: non-call app (mpv) is ignored",
+      m.source_output_is_call(streams[2]) is False)
+check("--call-any-mic: any non-corked capture stream counts (corked still ignored)",
+      m.source_output_is_call(streams[2], any_mic=True) is True
+      and m.source_output_is_call(streams[1], any_mic=True) is False)
+check("--call-apps: custom allowlist replaces the built-in one",
+      m.source_output_is_call(streams[2], patterns=("mpv",)) is True
+      and m.source_output_is_call(streams[0], patterns=("mpv",)) is False)
+check("call allowlist: non-RUNNING state is ignored",
+      m.source_output_is_call({"corked": False, "state": "IDLE",
+                               "props": {"application.name": "Discord"}}) is False)
+check("call allowlist: default patterns cover Discord/Zoom/Teams/Slack/Signal/Telegram",
+      all(p in m.DEFAULT_CALL_APP_PATTERNS
+          for p in ("discord", "zoom", "teams", "slack", "signal", "telegram"))
+      and "chrome" not in m.DEFAULT_CALL_APP_PATTERNS)
+check("parse_call_color: RRGGBB / #RRGGBB / invalid fallback",
+      m.parse_call_color("ff8800") == (255, 136, 0)
+      and m.parse_call_color("#00ff00") == (0, 255, 0)
+      and m.parse_call_color("nope") == m.CALL_LIGHT_COLOR
+      and m.parse_call_color(None) == m.CALL_LIGHT_COLOR)
+check("bright red in-call table: both elements, 5 segments, Solid mode constant",
+      m.build_call_lighting_table() == {0: [(255, 0, 0)] * 5, 1: [(255, 0, 0)] * 5}
+      and m.CALL_LIGHT_MODE == m.LIGHT_MODE_SOLID)
+
+# The host locale here is de_DE: pactl translates its field names - the parser
+# must cope with that, and pactl itself is pinned to the C locale.
+GERMAN_PACTL = (
+    "Quellen-Ausgabe #426\n"
+    "\tTreiber: PipeWire\n"
+    "\tClient: 425\n"
+    "\tQuelle: 59\n"
+    "\tUnterbrochen: nein\n"
+    "\tEigenschaften:\n"
+    '\t\tapplication.name = "Zoom"\n'
+    '\t\tmedia.name = "record"\n'
+    "\n"
+    "Quellen-Ausgabe #427\n"
+    "\tClient: 428\n"
+    "\tQuelle: 59\n"
+    "\tUnterbrochen: ja\n"
+    "\tEigenschaften:\n"
+    '\t\tapplication.name = "Discord"\n'
+)
+gstreams = m.parse_pactl_source_outputs(GERMAN_PACTL)
+check("pactl parse: translated (German) output parses too",
+      len(gstreams) == 2
+      and gstreams[0]["props"]["application.name"] == "Zoom"
+      and gstreams[0]["corked"] is False and gstreams[0]["client"] == "425"
+      and gstreams[0]["source"] == "59"
+      and gstreams[1]["corked"] is True
+      and m.source_output_is_call(gstreams[0]) is True
+      and m.source_output_is_call(gstreams[1]) is False)
+check("pactl_env pins the C locale (no translated field names)",
+      m.pactl_env().get("LC_ALL") == "C" and m.pactl_env().get("LANGUAGE") == "C")
+check("pipewire-pulse: pulse.corked property is honoured as corked",
+      m.source_output_is_call({"corked": False, "state": None,
+                               "props": {"application.name": "Discord",
+                                         "pulse.corked": "true"}}) is False
+      and m.source_output_is_call({"corked": False, "state": None,
+                                   "props": {"application.name": "Discord",
+                                             "pulse.corked": "false"}}) is True)
+
+# --- CallMonitor: one on_change per state change, deduped, missing pactl disables -------------
+ev = []
+mon = m.CallMonitor(lambda active, label: ev.append((active, label)), glib_idle_add=None)
+with mock.patch.object(m.subprocess, "run",
+                       return_value=types.SimpleNamespace(returncode=0, stdout=PACTL_OUTPUT)):
+    mon._evaluate()
+    mon._evaluate()
+check("CallMonitor: one on_change for the Discord stream, duplicate queries deduped",
+      ev == [(True, "Discord")], ev)
+only_other = "Source Output #58" + PACTL_OUTPUT.split("Source Output #58")[1]
+with mock.patch.object(m.subprocess, "run",
+                       return_value=types.SimpleNamespace(returncode=0, stdout=only_other)):
+    mon._evaluate()
+check("CallMonitor: call end reported once the only call stream is gone",
+      ev[-1] == (False, None) and len(ev) == 2, ev)
+with mock.patch.object(m.subprocess, "run",
+                       return_value=types.SimpleNamespace(returncode=1, stdout="")):
+    ev_before = list(ev)
+    mon._evaluate()
+check("CallMonitor: failed query keeps the last known state", ev == ev_before)
+mon2 = m.CallMonitor(lambda a, l: ev.append((a, l)), glib_idle_add=None)
+with mock.patch.object(m.shutil, "which", return_value=None), \
+     mock.patch.object(m.subprocess, "run", side_effect=FileNotFoundError):
+    started = mon2.start()
+check("CallMonitor: missing pactl disables the feature cleanly", started is False
+      and ev == ev_before)
+mon3 = m.CallMonitor(lambda a, l: None, glib_idle_add=lambda fn, *a: None)
+check("CallMonitor: pactl present (shutil.which) starts", mon3._pactl_available() is True)
+
+r_fd, w_fd = os.pipe()
+pipe_out = os.fdopen(r_fd, "r")
+
+class FakeSubProc:
+    def __init__(self, out): self.stdout = out
+    def poll(self): return None
+    def terminate(self): pass
+
+mon4 = m.CallMonitor(lambda a, l: None, glib_idle_add=None)
+evaluated = []
+mon4._query_streams = lambda: (evaluated.append(1),
+                                m.parse_pactl_source_outputs(PACTL_OUTPUT))[1]
+res = {}
+
+def _watch_worker():
+    res["saw"] = mon4._watch_subscription(FakeSubProc(pipe_out))
+
+th = threading.Thread(target=_watch_worker, daemon=True)
+th.start()
+time.sleep(0.1)
+os.write(w_fd, b"Event 'new' on source-output #57\n")
+time.sleep(m.CALL_CAPTURE_QUERY_DEBOUNCE + 0.4)
+os.close(w_fd)
+th.join(2.0)
+check("CallMonitor: source-output event -> one debounced query, EOF ends the watch",
+      len(evaluated) == 1 and res.get("saw") is True and not th.is_alive(),
+      "evals=%d saw=%s" % (len(evaluated), res.get("saw")))
+
+# --- In-call lights: call-mode state machine (fake app, no hardware) -------------------------
+class CallGLib:
+    def __init__(self): self._next = 1; self.pending = {}
+    def timeout_add(self, ms, fn):
+        i = self._next; self._next += 1; self.pending[i] = (ms, fn); return i
+    def source_remove(self, i): self.pending.pop(i, None)
+    def idle_add(self, *a, **k): return 0
+
+RED_TABLE = {0: [(255, 0, 0)] * 5, 1: [(255, 0, 0)] * 5}
+
+def call_app_stub(**kw):
+    applied, written = [], []
+    rd = mock.MagicMock()
+    rd.read_feature.return_value = bytes([0x4A, 0])
+    factory = {el: [tuple(m.LIGHT_FACTORY_FRAMES[el][i % m.LIGHT_SEGMENTS])
+                    for i in range(m.LIGHT_SEGMENTS)] for el in m.LIGHT_ELEMENTS}
+    attrs = dict(
+        call_lights=True, call_color=m.CALL_LIGHT_COLOR, call_apps=m.DEFAULT_CALL_APP_PATTERNS,
+        call_any_mic=False, call_hangover=5.0, call_lights_only=False,
+        call_lights_keep_off=False, call_lights_min_battery=0,
+        _call_active=False, _call_app=None, _call_restore=None, _call_suspended=False,
+        _call_suppressed=False, _call_leave_source=0, _call_only_idle_off_done=False,
+        _reapply_call_lights_after_refresh=False,
+        _lighting_busy=False, _lighting_abort=False, _lighting_pending=None,
+        _lighting_table={el: list(factory[el]) for el in m.LIGHT_ELEMENTS},
+        _lighting_tempo=m.LIGHT_TEMPO, _lighting_mode=None, _lights_on=True,
+        lights_off_threshold=15, _lights_off_fired=False,
+        hidraw_reader=rd, last_sample=types.SimpleNamespace(percent=80),
+        _model_name="JBL Quantum810 Wireless", notifier=mock.MagicMock(),
+        GLib=CallGLib(), _applied=applied, _written=written, _factory=factory,
+    )
+    attrs.update(kw)
+    app = types.SimpleNamespace(**attrs)
+
+    def fake_set_lighting(table, end_lights_off=False):
+        norm = {el: [tuple(c) for c in cols] for el, cols in table.items()}
+        app._lighting_table = norm
+        applied.append({"table": norm, "end_off": bool(end_lights_off),
+                        "tempo": app._lighting_tempo, "mode": app._lighting_mode})
+
+    def fake_write_lights(on, reason=""):
+        app._lights_on = on
+        written.append((on, reason))
+        return True
+
+    app._set_lighting = fake_set_lighting
+    app._write_lights_state = fake_write_lights
+    app._render = lambda: None
+    for name in ("_enter_call_mode", "_leave_call_mode", "_on_call_state",
+                 "_schedule_call_leave", "_cancel_call_leave", "_call_leave_timeout",
+                 "_call_lights_label", "_toggle_lights", "_maybe_auto_lights_off",
+                 "_reapply_call_lights"):
+        setattr(app, name, getattr(App, name).__get__(app))
+    return app
+
+def flush_call_leave(app):
+    for _, (_, fn) in list(app.GLib.pending.items()):
+        fn()
+    app.GLib.pending.clear()
+
+app = call_app_stub()
+App._on_call_state(app, True, "Discord")
+check("call start: snapshot taken + bright red Solid table written",
+      app._call_active is True and app._call_app == "Discord" and len(app._applied) == 1
+      and app._applied[0]["table"] == RED_TABLE
+      and app._applied[0]["mode"] == m.LIGHT_MODE_SOLID
+      and app._applied[0]["tempo"] == m.LIGHT_TEMPO
+      and app._applied[0]["end_off"] is False
+      and app._call_restore["table"] == app._factory
+      and app._call_restore["tempo"] == m.LIGHT_TEMPO
+      and app._call_restore["mode"] is None
+      and app._call_restore["lights_on"] is True)
+App._on_call_state(app, False, None)
+check("call end: restore waits for the hangover (no write yet)",
+      app._call_active is True and len(app._applied) == 1
+      and app._call_leave_source in app.GLib.pending)
+App._on_call_state(app, True, "Discord")  # stream came back inside the hangover
+check("hangover cancelled when the call stream returns",
+      app._call_leave_source == 0 and app.GLib.pending == {}
+      and len(app._applied) == 1 and app._call_restore is not None)
+App._on_call_state(app, False, None)
+flush_call_leave(app)
+check("call end: snapshot table/tempo/mode restored, lights stay on",
+      app._call_active is False and app._call_app is None and app._call_restore is None
+      and len(app._applied) == 2 and app._applied[-1]["table"] == app._factory
+      and app._applied[-1]["tempo"] == m.LIGHT_TEMPO and app._applied[-1]["mode"] is None
+      and app._applied[-1]["end_off"] is False)
+
+app = call_app_stub(_lights_on=False, call_hangover=0.0)
+App._on_call_state(app, True, "ZOOM VoiceEngine")
+check("call start turns the lights on red even when they were off",
+      app._applied[-1]["table"] == RED_TABLE
+      and app._call_restore["lights_on"] is False)
+App._on_call_state(app, False, None)  # hangover 0 -> restores immediately
+check("call end restores the table and ends dark (end_lights_off)",
+      app._call_active is False and app._applied[-1]["table"] == app._factory
+      and app._applied[-1]["end_off"] is True)
+
+app = call_app_stub(_lights_on=False, call_lights_keep_off=True, call_hangover=0.0)
+App._on_call_state(app, True, "Discord")
+check("--call-lights-keep-off: an off headset stays dark",
+      app._applied == [] and app._call_suppressed is True)
+App._on_call_state(app, False, None)
+check("--call-lights-keep-off: call end has nothing to restore",
+      app._applied == [] and app._call_active is False)
+
+app = call_app_stub(last_sample=types.SimpleNamespace(percent=10),
+                    call_lights_min_battery=20)
+App._on_call_state(app, True, "Discord")
+check("--call-lights-min-battery gates the in-call color",
+      app._applied == [] and app._call_suppressed is True)
+app = call_app_stub(last_sample=types.SimpleNamespace(percent=50),
+                    call_lights_min_battery=20)
+App._on_call_state(app, True, "Discord")
+check("--call-lights-min-battery allows the color above the gate", len(app._applied) == 1)
+
+app = call_app_stub()
+App._on_call_state(app, True, "Discord")
+fired = App._maybe_auto_lights_off(app, 10)
+check("auto lights-off wins over the in-call color (yields, snapshot ends dark)",
+      fired is True and app._call_suspended is True
+      and app._call_restore["lights_on"] is False and app._lights_on is False)
+app.call_hangover = 0.0
+App._on_call_state(app, False, None)
+check("after the yielded call the old table returns and the lights end off",
+      app._applied[-1]["table"] == app._factory and app._applied[-1]["end_off"] is True)
+
+app = call_app_stub()
+App._on_call_state(app, True, "Discord")
+App._toggle_lights(app)
+check("manual lights-off during a call yields the in-call color",
+      app._lights_on is False and app._call_suspended is True
+      and app._written[-1][0] is False)
+App._toggle_lights(app)
+check("manual lights-on during a call brings the in-call color back",
+      app._lights_on is True and app._call_suspended is False)
+App._toggle_lights(app)
+app.call_hangover = 0.0
+App._on_call_state(app, False, None)
+check("restore after a manual lights-off during the call ends dark",
+      app._applied[-1]["table"] == app._factory and app._applied[-1]["end_off"] is True)
+
+app = call_app_stub(call_lights_only=True, call_hangover=0.0)
+App._on_call_state(app, True, "Discord")
+check("--call-lights-only: red on during the call",
+      len(app._applied) == 1 and app._applied[0]["table"] == RED_TABLE)
+App._on_call_state(app, False, None)
+check("--call-lights-only: restore ends dark",
+      app._applied[-1]["table"] == app._factory and app._applied[-1]["end_off"] is True)
+
+app = call_app_stub()
+App._on_call_state(app, True, "Discord")
+App._reapply_call_lights(app)
+check("re-apply after a headset power cycle rewrites the in-call table",
+      len(app._applied) == 2 and app._applied[-1]["table"] == RED_TABLE
+      and app._applied[-1]["tempo"] == m.LIGHT_TEMPO
+      and app._applied[-1]["mode"] == m.LIGHT_MODE_SOLID)
+app._call_suppressed = True
+App._reapply_call_lights(app)
+check("re-apply is skipped when the call color was suppressed", len(app._applied) == 2)
+
+app = call_app_stub()
+check("call lights label: idle", App._call_lights_label(app) == "enabled (idle)")
+app.call_lights_only = True
+check("call lights label: only in calls", App._call_lights_label(app) == "only in calls (idle)")
+app._call_active = True
+app._call_app = "Discord"
+check("call lights label: red during a call", App._call_lights_label(app) == "red (Discord)")
+app._call_suppressed = True
+check("call lights label: suppressed during a call",
+      App._call_lights_label(app) == "suppressed (Discord)")
+
+ed_app = fake_editor_app()
+ed_app.call_lights = True
+ed_app._call_active = True
+ed_app._call_app = "Discord"
+ed_app._call_suppressed = False
+ed_app._lighting_table = RED_TABLE          # live state during the call
+ed_app._lighting_mode = m.LIGHT_MODE_SOLID
+ed_app._call_restore = {"table": {el: list(ed_app._factory[el]) for el in m.LIGHT_ELEMENTS},
+                        "tempo": m.LIGHT_TEMPO, "mode": None, "lights_on": True}
+ed_app._open_lighting_editor()
+ed_c = ed_app._lighting_editor
+check("Lighting Editor opens during a call seeded from the restore target (not red)",
+      all(rgba_ints(ed_c["color_buttons"][(el, i)].get_rgba()) == ed_app._factory[el][i]
+          for el in m.LIGHT_ELEMENTS for i in range(m.LIGHT_SEGMENTS))
+      and ed_c["mode_radios"][None].get_active() is True)
+blue_btn = ed_c["preset_buttons"][2]  # LIGHT_PRESETS: Red, Green, Blue, White, Teal
+blue_btn.handlers["clicked"](blue_btn)
+flush_editor(ed_app)
+check("Lighting Editor edit during a call only updates the restore target (red stays)",
+      ed_app._applied == []
+      and ed_app._call_restore["table"] == {0: [(0, 0, 255)] * 5, 1: [(0, 0, 255)] * 5})
+ed_app._call_active = False
+ed_c["preset_buttons"][1].handlers["clicked"](ed_c["preset_buttons"][1])  # Green, idle again
+flush_editor(ed_app)
+check("Lighting Editor edit after the call applies normally again",
+      len(ed_app._applied) == 1
+      and ed_app._applied[-1] == {0: [(0, 255, 0)] * 5, 1: [(0, 255, 0)] * 5})
+ed_app._close_lighting_editor()
+
+tick2 = mock.MagicMock()
+reader.read_state.return_value = None
+tick2.hidraw_reader = reader
+tick2._lighting_busy = False
+tick2._refresh_at = 0.0
+tick2._last_state_poll = time.monotonic()
+tick2._last_mic_poll = time.monotonic()
+tick2._serial_tried = True
+tick2._is_muted = False
+tick2.pyusb_reader = None
+tick2.last_sample = types.SimpleNamespace(percent=80)
+tick2._last_label = "x"
+tick2._apply_status.return_value = False
+tick2._read_all_once.return_value = (None, None, None)
+tick2._maybe_auto_lights_off.return_value = False
+tick2.call_lights = True
+tick2.call_lights_only = True
+tick2._call_only_idle_off_done = False
+tick2._call_active = False
+tick2._lights_on = True
+tick2._reapply_call_lights_after_refresh = False
+tick2._render = lambda: None
+writes = []
+
+def _write_lights(on, reason=""):
+    writes.append((on, reason))
+    tick2._lights_on = on
+    return True
+
+tick2._write_lights_state = _write_lights
+App._tick(tick2)
+check("--call-lights-only: one-shot idle lights-off once the reader works",
+      writes == [(False, "call lights only")] and tick2._lights_on is False
+      and tick2._call_only_idle_off_done is True)
+App._tick(tick2)
+check("--call-lights-only: idle lights-off is one-shot (a manual lights-on is not fought)",
+      len(writes) == 1)
+tick2._call_only_idle_off_done = False
+tick2._lights_on = True
+tick2._call_active = True
+App._tick(tick2)
+check("--call-lights-only: a call in progress keeps the lights on",
+      writes == [(False, "call lights only")])
+
+app_menu = fake_menu_app(False)
+app_menu.call_lights = True
+quick_menu = app_menu._build_menu()
+adv_menu = by_label(quick_menu.children, "Advanced")[0].submenu
+check("advanced submenu: Call lights status row only with --call-lights",
+      "Call lights: --" in [w.label for w in adv_menu.children])
+app_menu = fake_menu_app(False)
+quick_menu = app_menu._build_menu()
+adv_menu = by_label(quick_menu.children, "Advanced")[0].submenu
+check("advanced submenu: no Call lights row without --call-lights",
+      "Call lights: --" not in [w.label for w in adv_menu.children])
+
 bad = [r for r in results if not r[1]]
 print("\n%d checks, %d failed" % (len(results), len(bad)))
 sys.exit(1 if bad else 0)

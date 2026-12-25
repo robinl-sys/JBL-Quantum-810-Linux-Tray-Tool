@@ -280,6 +280,8 @@ mute actually gates the capture path.
   `--lights on|off|keep`, `--listen SEC`; arms automatically before writes)
 - `tools/jbl_status_probe.py` - live protocol probe (`--monitor`, `--features`,
   `--scan`, `--correlate`)
+- `tools/call_probe.py` - call-lights probe (live microphone capture streams via
+  `pactl`, no HID access; shows what `--call-lights` would count as a call)
 - `jbl_quantum_810_tray.py` - quick popup shows battery/charging (inferred from
   the battery trend - no HID flag exists), game/chat, mic state and (with
   `--enable-controls`) ANC cycle + lights toggle; an **Advanced** submenu

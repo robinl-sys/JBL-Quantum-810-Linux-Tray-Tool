@@ -60,6 +60,54 @@ lighting worker (one write burst, clamps enforced); closing flushes a pending
 change. The window is single-instance (re-selecting the menu item presents the
 open window).
 
+## In-call lights (`--call-lights`)
+
+Opt-in: while a call app captures the microphone the headset shows a solid
+bright red (both elements, 5 identical segments of `--call-color`, default
+`ff0000`, mode `Solid` = `0x01`, tempo `0x64`) and goes back to the previous
+table/speed/mode **and lights state** when the call ends. Works without
+`--enable-controls` - it reuses the tray's verified lighting recipe (arm GET
+round if the `LIGHT_ARM_TTL` expired, `0x4c` header + `0x4d` frames per element,
+single `4b 01` commit, >= 1 s between bursts) and the same clamps.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--call-lights` | off | Enable in-call lighting. |
+| `--call-color RRGGBB` | `ff0000` | In-call color ("bright red"). |
+| `--call-apps PATTERNS` | built-in allowlist | Comma-separated app-name substrings (replaces `discord, zoom, teams, slack, signal, telegram, skype, mumble, teamspeak, ts3, jitsi, element, whatsapp`). |
+| `--call-any-mic` | off | Any non-corked capture stream counts as a call. |
+| `--call-hangover SEC` | 5 | Grace before restoring (no flicker on reconnect). |
+| `--call-lights-only` | off | Lights stay off while idle; only on (red) during a call. |
+| `--call-lights-keep-off` | off | Never turn lights on for a call (recolor only if already on). |
+| `--call-lights-min-battery PERCENT` | 0 | Skip the red at/below this battery level. |
+
+Detection: `pactl subscribe` + `pactl list source-outputs` (PulseAudio or
+PipeWire-pulse; `Corked: yes` streams are ignored, allowlist matched against
+`application.name` / `application.process.binary` / `media.name` /
+`media.role` / node props). `tools/call_probe.py [--watch] [--any-mic]
+[--apps ...]` prints the live streams and what the tray would do with them.
+
+Priority rules:
+
+- A call turns the lights **on** even when they were off (manual off or
+  low-battery auto lights-off); `--call-lights-keep-off` /
+  `--call-lights-min-battery` opt out.
+- Manual lights-off during a call yields the in-call color for that call and
+  the restore keeps the lights off.
+- `--auto-lights-off` (low-battery guard) always wins over the in-call color.
+- A Lighting Editor edit during a call only updates the restore target.
+- `--call-lights-only` turns the idle lights off once at startup (a manual
+  lights-on while idle is respected until the next call ends) and restores to
+  dark after each call by sending `0x4b 00` right after the restore burst
+  (inside the burst worker, same `0x4a` read-back as the manual toggle).
+- After a headset power cycle / dongle re-attach the in-call color is re-applied
+  once the refresh round ran.
+
+Caveats: there is no color read-back on the 810 - the restore uses the
+in-session snapshot, so a tray restart mid-call restores the session default.
+Latency is ~1-2 s (burst + burst gap, plus the arming GET round when the TTL
+expired).
+
 ## CLI
 
 ```bash
