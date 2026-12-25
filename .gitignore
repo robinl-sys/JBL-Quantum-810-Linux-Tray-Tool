@@ -20,6 +20,9 @@ build/
 dist/
 *.egg-info/
 
+# Examples
+screenshots
+
 # Logs
 *.log
 

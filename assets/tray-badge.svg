@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  JBL Quantum tray badge - hand-editable master template (128 x 128).
+
+  Placeholders replaced by jbl_quantum_810_tray.py (spaced here in the comment
+  so they are not substituted themselves):
+    {{ INK }}        outline / nub / digit colour (light ink on dark panels,
+                     dark ink on light panels)
+    {{ FILL }}       charge-level colour (green >= 50 %, amber 20-49 %, red < 20 %)
+    {{ BAR_WIDTH }}  charge-bar width in px (0.0 .. 86.0, tracks the percentage)
+    {{ DIGITS }}     generated 7-segment digit paths (use currentColor via the
+                     parent <g color="{{ INK }}">)
+
+  Edit freely: the cache filename includes a short hash of this file, so the
+  panel picks up your changes the next time the tray renders an icon.
+  Keep the 128x128 viewBox and the four placeholders.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Percentage digits + battery outline + charge bar -->
+  <g color="{{INK}}">
+    {{DIGITS}}
+    <rect x="10" y="76" width="100" height="44" rx="10" fill="none"
+          stroke="{{INK}}" stroke-width="7"/>
+    <rect x="113" y="88" width="9" height="20" rx="3" fill="{{INK}}"/>
+    <rect x="17" y="83" width="{{BAR_WIDTH}}" height="30" rx="5" fill="{{FILL}}"/>
+  </g>
+</svg>

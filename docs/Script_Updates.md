@@ -2,6 +2,123 @@
 
 ## Latest updates (2026-12-25)
 
+### Serial moved to the Lighting Editor, no Charging in Advanced, proper window icon
+
+- **Serial number**: removed from the Advanced popup (`_menu_serial_item`) and
+  moved to the Lighting Editor's bottom-left footer (`Serial: ...`). It
+  populates from `self._serial` on open and refreshes when the serial arrives
+  later (`_lighting_editor_update_serial()` called from `_render`). The tooltip
+  keeps its serial line.
+- **No "Charging" in Advanced**: the row was `Est. remaining` flipping to
+  "Charging" while charging (`BatteryHistory.summary()`). The charging branch
+  now returns no menu/tooltip line, so Advanced stays `Est. remaining: --`
+  while charging; charging is shown only in the quick popup (and the tooltip's
+  inferred charging line).
+- **Window icon**: the Lighting Editor now gets `assets/app-icon.svg` via a
+  robust `_set_window_icon()` helper - GdkPixbuf SVG load +
+  `dialog.set_icon()`/`Gtk.Window.set_default_icon()`, with
+  `set_icon_from_file()`, `set_icon_name("jbl-quantum810-tray")` and
+  `set_default_icon_name(...)` fallbacks. `GLib.set_prgname` /
+  `Gdk.set_program_class` are set to `jbl-quantum810-tray` at startup so
+  Wayland/X11 compositors resolve the installed desktop entry/icon instead of
+  the default yellow "W".
+- **Tests** (`tests/test_qe_parity.py`): 6 new checks (charging summary yields
+  no Advanced/tooltip line, discharging still shows the estimate, editor
+  serial footer, window icon fallbacks) - 104 checks total, all passing.
+- **Docs**: `README.md`, `docs/Usage.md`, `docs/RGB_Lighting.md`,
+  `docs/HID_Reports.md` and `docs/QE-Parity.md` updated.
+
+## Updates (2026-12-25)
+
+### Advanced popup deduplicated + auto lights-off controls in the Lighting Editor
+
+- **Advanced popup** (`jbl_quantum_810_tray.py`): removed the rows that
+  duplicated the quick popup - `Battery: 45% (updated Xs ago)`, `Microphone`
+  and `Game/Chat` (charging was never duplicated in Advanced). Advanced now
+  shows `Last update: Xs ago` (freshness only, no repeated battery %),
+  `Est. remaining`, `ANC`, `Lights`, `Sidetone`, `Auto power off`,
+  `Auto lights off`, `Serial`, then Audio / Lighting Editor / Power and
+  Refresh now.
+- **Lighting Editor**: new **Auto lights off** section with a
+  **Turn lights off on low battery** checkbox and a **Below ... %** slider
+  (5-25 % in 5 % steps, value label, marks). Unchecking sets
+  `lights_off_threshold = 0` and greys the slider; the last non-zero value is
+  remembered (`_lights_off_threshold_last`) and restored on re-enable. Slider
+  changes snap to 5 % steps, clamp to 5..25, apply live for the session and
+  refresh the Advanced `Auto lights off` row. Reset to factory leaves the auto
+  lights-off settings untouched. CLI `--auto-lights-off` semantics unchanged
+  (0 disables; wider 0..100 range, the editor shows a clamped value).
+- **Tests** (`tests/test_qe_parity.py`): 14 new checks (Advanced has no
+  duplicated rows + Last update row; editor auto lights-off toggle, slider
+  snapping/clamping, disabled/greyed state, remembered value, CLI disabled and
+  >25 % cases, reset-to-factory independence) - 98 checks total, all passing.
+- **Docs**: `README.md`, `docs/Usage.md`, `docs/RGB_Lighting.md`,
+  `docs/HID_Reports.md` and `docs/QE-Parity.md` updated.
+
+## Updates (2026-12-25)
+
+### Lighting Editor window (replaces the Lighting submenu)
+
+- **Lighting Editor** (`jbl_quantum_810_tray.py`): `Advanced -> Lighting Editor…`
+  (`--enable-controls`) opens one non-modal, single-instance window with the
+  whole lighting setup: **Presets** (Red/Green/Blue/White/Teal + Custom color…),
+  **Logo / Ring** rows of 5 color swatches each (the per-segment custom editor)
+  with **All segments…** per element, a live ring/logo **preview** (best effort,
+  skipped without the GTK cairo bridge), **Effect** radios for Mode
+  (Default/Breathing/Glitch/Solid/Wave) and Speed (0.5x/1x/1.5x, greyed for
+  Solid), plus **Reset to factory** and **Close**.
+- Edits are staged and live-applied after a ~350 ms debounce
+  (`LIGHTING_EDITOR_DEBOUNCE_MS`) through the existing coalescing
+  `_set_lighting` worker (clamps + burst gap unchanged); closing flushes a
+  pending change. A load guard prevents writes while the window is populated.
+- Removed the old Lighting submenu (`Solid color…`, `Logo/Ring color…`,
+  `Custom (segments)…`, `Speed ▸`, `Mode ▸`, `Reset to factory`) and the old
+  `_pick_lighting_color` / `_edit_lighting_segments` dialogs; the preset list
+  lives in `LIGHT_PRESETS`.
+- **Tests** (`tests/test_qe_parity.py`): 17 new checks (fake-GTK editor build +
+  structure, load guard, presets, debounced apply, mode/speed, Solid greys
+  Speed, chooser actions, single segment change, reset to factory, single
+  instance, close-flush, preview draw) - 84 checks total, all passing.
+- **Docs**: `README.md`, `docs/Usage.md`, `docs/RGB_Lighting.md`,
+  `docs/HID_Reports.md` and `docs/QE-Parity.md` updated.
+
+## Updates (2026-12-25)
+
+### Quick-popup declutter, charging status, hand-editable SVG assets
+
+- **Quick popup** (`jbl_quantum_810_tray.py`): the top-level tray menu now
+  shows only `Battery: 45%` (last-check age moved to Advanced), `Charging`,
+  `Game/Chat`, `Microphone`, the two quick actions `Cycle ANC` and
+  `Lights: turn on/off` (still opt-in via `--enable-controls`), `Advanced ▸`
+  and `Quit`.
+- **Advanced submenu** (QuantumENGINE-style): full status rows (`Battery` with
+  `updated Xs ago`, `Est. remaining`, `ANC`, `Microphone`, `Game/Chat`,
+  `Lights`, `Sidetone`, `Auto power off`, `Auto lights off`, `Serial`), the
+  **Audio** (`Cycle ANC`, `Sidetone ▸`), **Lighting** (RGB submenu) and
+  **Power** (`Auto power off ▸`) categories when `--enable-controls` is set,
+  and `Refresh now`.
+- **Charging status**: the dongle has no charging flag over HID, so
+  `BatteryHistory.charging_inferred()` infers it from the battery trend
+  (30-min regression slope + short-window fallback); shown as
+  `Charging: yes/no (inferred)` in the quick popup and tooltip, `--` until a
+  trend is visible.
+- **Assets**: new `assets/` folder with hand-editable SVGs -
+  `tray-badge.svg` template (`{{INK}}`, `{{FILL}}`, `{{BAR_WIDTH}}`,
+  `{{DIGITS}}`), menu icons in `assets/icons/` and `app-icon.svg` (moved from
+  `icons/`). `JBL_TRAY_ASSETS_DIR` overrides the lookup folder; the cached SVG
+  filename includes a template hash so hand edits invalidate the panel cache;
+  a built-in template fallback keeps single-file runs working. `install.sh`
+  copies `assets/` next to the script and installs `assets/app-icon.svg` as
+  the launcher icon.
+- **Tests** (`tests/test_qe_parity.py`): 20 new checks (charging
+  inference/labels, asset template/fallback/cache hash, asset XML validity,
+  fake-GTK quick popup vs Advanced submenu structure) - 67 checks total, all
+  passing.
+- **Docs**: `README.md`, `docs/Usage.md` and `docs/HID_Reports.md` updated for
+  the new menu/charging/assets; new `assets/README.md`.
+
+## Updates (2026-12-25)
+
 ### Automatic lights-off on low battery (+ frontpage / docs split)
 
 - **Auto lights-off** (`jbl_quantum_810_tray.py`): when the battery drops to

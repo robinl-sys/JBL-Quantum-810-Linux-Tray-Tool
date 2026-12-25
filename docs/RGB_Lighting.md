@@ -31,12 +31,34 @@ The tray's lighting write is tunable via `--lighting-delay` /
 
 ## Tray controls (with `--enable-controls`)
 
-Menu -> **Lighting** -> **Solid color...** (both elements), the presets
-**Red / Green / Blue / White / Teal (factory)**, **Logo color...** /
-**Ring color...** (set one element independently), **Custom (segments)...**
-(a 2x5 grid of color swatches - logo/ring x 5 segments), **Speed**
-(0.5x/1x/1.5x - the 2x strobe value is omitted), **Mode**
-(Breathing/Glitch/Solid/Wave - "Solid" greys out Speed) or **Reset to factory**.
+Advanced -> **Lighting Editor…** opens the Lighting Editor window - one
+non-modal window with the whole setup:
+
+- **Presets**: Red / Green / Blue / White / Teal (factory) + **Custom color…**
+  (one color for both elements)
+- **Logo / Ring**: five color swatches per element (the per-segment custom
+  editor; click a swatch for the GTK color chooser) + **All segments…** per
+  element
+- **Preview**: ring + logo drawing updated live from the swatches (best effort;
+  skipped when the GTK cairo bridge is missing)
+- **Effect**: Mode radios (Default / Breathing / Glitch / Solid / Wave) and
+  Speed radios (0.5x/1x/1.5x - the 2x strobe value is omitted; greyed out while
+  Solid is selected)
+- **Auto lights off**: checkbox to enable/disable the automatic lights-off and
+  a **Below ... %** slider for the threshold (5-25 % in 5 % steps); disabled
+  greys the slider out, the remembered value is restored on re-enable
+- **Footer**: `Serial: <part/serial>` in the bottom-left corner (updates live
+  when the serial is read)
+- **Reset to factory** (teal table + 0.5x + Default) and **Close**
+
+The window icon is `assets/app-icon.svg` (GdkPixbuf `set_icon` /
+`set_default_icon` with file/theme-icon fallbacks; `prgname`/`program_class`
+match `jbl-quantum810-tray` so Wayland/X11 resolve the installed icon).
+
+Edits are live-applied after a ~350 ms debounce through the same coalescing
+lighting worker (one write burst, clamps enforced); closing flushes a pending
+change. The window is single-instance (re-selecting the menu item presents the
+open window).
 
 ## CLI
 

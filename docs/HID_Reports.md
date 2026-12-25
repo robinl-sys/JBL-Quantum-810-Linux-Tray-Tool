@@ -215,12 +215,13 @@ a worker
 thread so the UI never blocks; it skips re-arming while fresh
 (`LIGHT_ARM_TTL`, 60 s) and coalesces rapid color clicks (newest color wins):
 
-- **Tray** (`--enable-controls`): menu -> Lighting -> "Solid color…" / color
-  presets / "Logo color…" / "Ring color…" / "Custom (segments)…", plus
-  **Speed** and **Mode** radio submenus (the decoded `0x4c` tempo / `0x4d`
-  mode selectors; "Solid" greys out Speed) and "Reset to factory". Applies
-  as a paced two-pass write (`LIGHT_RESET_SEGMENTS` + `LIGHT_SEGMENTS`,
-  `LIGHT_SET_DELAY`).
+- **Tray** (`--enable-controls`): Advanced -> **Lighting Editor…** opens a
+  single non-modal window: presets row, five per-segment color swatches per
+  element (Logo / Ring) with **All segments…** choosers, a live ring/logo
+  preview, **Mode** / **Speed** radio rows (the decoded `0x4c` tempo / `0x4d`
+  mode selectors; "Solid" greys out Speed), **Reset to factory** and **Close**.
+  Edits are staged and live-applied after a ~350 ms debounce through the paced
+  write worker (clamps, burst gap and coalescing unchanged).
 - **CLI** `tools/jbl_rgb.py`:
   - `--status` - read-only probe (state + `0x4c`/`0x4d`/`0x4e` GET attempts)
   - `--solid RRGGBB [--element logo|ring|both]` - clearing pass plus one
@@ -279,11 +280,13 @@ mute actually gates the capture path.
   `--lights on|off|keep`, `--listen SEC`; arms automatically before writes)
 - `tools/jbl_status_probe.py` - live protocol probe (`--monitor`, `--features`,
   `--scan`, `--correlate`)
-- `jbl_quantum_810_tray.py` - tray shows ANC/mic/mix/lights/sidetone/serial
-  plus a battery drain estimate; menu controls behind `--enable-controls`
-  (ANC cycle, lights toggle, sidetone radio group) including a **Lighting**
-  submenu with a color picker and presets (breathing effect). Automatic
-  lights-off on low battery (feature `0x4b`, default at 15 %, see
-  `docs/Usage.md`) is on by default: an optional **Auto power off** radio
-  submenu and **Auto lights off** info row complete the menu. Lighting usage
-  and recipes: `docs/RGB_Lighting.md`.
+- `jbl_quantum_810_tray.py` - quick popup shows battery/charging (inferred from
+  the battery trend - no HID flag exists), game/chat, mic state and (with
+  `--enable-controls`) ANC cycle + lights toggle; an **Advanced** submenu
+  (QuantumENGINE-style **Audio** / **Lighting** / **Power** categories + full
+  status rows, see `docs/Usage.md`) holds sidetone, auto power off and the
+  **Lighting Editor…** window (presets, per-segment swatches, mode/speed,
+  auto lights-off toggle + 5-25 % threshold, serial footer, reset to factory).
+  Automatic lights-off on low battery (feature `0x4b`, default at 15 %) is on
+  by default. Lighting usage and recipes: `docs/RGB_Lighting.md`; hand-editable
+  SVG icons/template: `assets/`.

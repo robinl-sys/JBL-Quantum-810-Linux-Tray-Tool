@@ -19,7 +19,7 @@ APPLICATIONS_DIR="${HOME}/.local/share/applications"
 ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
 LAUNCHER_SRC="${ROOT_DIR}/applications/jbl-quantum810-tray.desktop"
 LAUNCHER_DST="${APPLICATIONS_DIR}/jbl-quantum810-tray.desktop"
-ICON_SRC="${ROOT_DIR}/icons/jbl-quantum810-tray.svg"
+ICON_SRC="${ROOT_DIR}/assets/app-icon.svg"
 
 # Any arguments are forwarded to the tray on every launch (baked into the
 # wrapper), e.g.: ./install.sh --enable-controls --notify-mute
@@ -37,6 +37,14 @@ mkdir -p "${SHARE_DIR}" "${BIN_DIR}" "${SYSTEMD_DIR}" "${AUTOSTART_DIR}" "${APPL
 echo "==> Copying app to ${APP_PATH}"
 cp -f "${ROOT_DIR}/jbl_quantum_810_tray.py" "${APP_PATH}"
 chmod +x "${APP_PATH}"
+
+# Hand-editable SVG assets (tray badge template + menu icons + app icon):
+# the app looks for them in assets/ next to the script.
+if [[ -d "${ROOT_DIR}/assets" ]]; then
+  echo "==> Copying assets to ${SHARE_DIR}/assets"
+  rm -rf "${SHARE_DIR}/assets"
+  cp -R "${ROOT_DIR}/assets" "${SHARE_DIR}/assets"
+fi
 
 echo "==> Creating wrapper at ${WRAPPER_PATH}"
 cat > "${WRAPPER_PATH}" <<EOF

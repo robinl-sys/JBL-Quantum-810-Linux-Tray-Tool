@@ -34,16 +34,38 @@
 - 📈 **Battery history & runtime estimate** - every percentage change is logged and
   the menu shows how much listening time is roughly left.
 - 🎛️ **Optional headset controls** (`--enable-controls`) - cycle ANC, toggle lights,
-  set sidetone, auto power off and RGB lighting (logo + ring, color picker + presets).
+  set sidetone, auto power off and a dedicated **Lighting Editor** window (presets,
+  per-segment logo/ring colors, live preview, mode/speed), neatly grouped in an
+  **Advanced** submenu modelled after QuantumENGINE.
+- 🎨 **Hand-editable SVG assets** - tray badge template and menu icons live as plain
+  SVG files in [`assets/`](assets/README.md), no Python needed to restyle them.
 - 🖥️ **Tested on KDE Plasma and GNOME**.
 
-When you hover the tray icon you get the full picture at a glance:
+The popup stays deliberately small: battery %, charging state (inferred from the
+battery trend), game/chat balance, mic/mute state and - with `--enable-controls` -
+the two quick actions you use most. Everything else is one click away in **Advanced**:
+
+```text
+Battery: 45%
+Charging: yes (inferred)
+Game/Chat: balanced (8/16)
+Microphone: on
+────────────
+Cycle ANC (off -> on -> talk-through)   [with --enable-controls]
+Lights: turn off                         [with --enable-controls]
+────────────
+Advanced ▸
+Quit
+```
+
+Hovering the tray icon shows the full picture:
 
 ```text
 JBL Quantum810 Wireless: 45%
+Charging: yes (inferred)
 Microphone: 🎤 Active
 ANC: on
-Game/Chat mix: 8/16
+Game/Chat mix: balanced (8/16)
 Lights: on
 Auto lights off: at 15%
 Sidetone: low
@@ -100,6 +122,8 @@ python3 ./jbl_quantum_810_tray.py --auto-lights-off 0   # disable the feature
 ```
 
 You can also bake the flag into your login service: `./install.sh --auto-lights-off 15`.
+With `--enable-controls` you can toggle the feature and adjust the threshold
+from 5 % to 25 % (5 % steps) right inside the **Lighting Editor** window.
 This feature works without `--enable-controls`. Details: [`docs/Usage.md`](docs/Usage.md).
 
 ## 🎛️ Optional headset controls
@@ -113,7 +137,7 @@ to add these menu entries. They change device state through HID feature reports:
 | **Lights** | on / off toggle |
 | **Sidetone** | off / low / mid / high (greyed out while muted) |
 | **Auto power off** | off / 30 min / 1 h / 2 h |
-| **Lighting (RGB)** | logo + ring colors, presets, color picker, per-segment editor, speed, mode, reset to factory |
+| **Lighting Editor…** | one window: presets, per-segment logo + ring color swatches, live preview, mode + speed, auto lights-off toggle + 5-25 % threshold, serial footer, reset to factory |
 
 The tray reads the current lights / sidetone / auto-power-off state back and marks it in
 the menu. The RGB protocol was decoded from QuantumENGINE captures and verified live:
@@ -148,7 +172,8 @@ All docs (including the early reverse-engineering notes) are indexed in
 - **`jbl_quantum_810_tray.py`** - the tray app (battery, notifications, controls, auto lights-off)
 - **`install.sh` / `uninstall.sh`** - install/remove the login service (flags are baked in)
 - **`setup_udev_rules.sh` / `check_permissions.sh`** - dongle permissions helper and verifier
-- **`systemd/`, `autostart/`, `applications/`, `icons/`** - service unit, `.desktop` entries, launcher icon
+- **`systemd/`, `autostart/`, `applications/`** - service unit and `.desktop` entries
+- **`assets/`** - hand-editable SVG icons (tray badge template, menu icons, launcher icon) - see [`assets/README.md`](assets/README.md)
 - **`tools/`** - analysis/debugging scripts (status reader, RGB CLI, protocol probe, captures)
 - **`docs/`** - detailed documentation
 - **`tests/`** - hardware-free tests: `python3 tests/test_qe_parity.py jbl_quantum_810_tray.py`
@@ -162,6 +187,8 @@ All docs (including the early reverse-engineering notes) are indexed in
   polling, so the 2.4 GHz link (and your battery) stays quiet.
 - **Notifications**: need libnotify or `notify-send`; without either the tray still runs
   and silently skips them.
+- **Charging state is inferred**: the dongle has no charging flag over HID, so the
+  tray reports charging from a rising battery trend (and `--` until a trend is visible).
 - **History**: `~/.local/share/jbl-quantum-tray/history.csv` - delete it to reset the
   runtime estimate.
 - **Stop the tray before using CLI tools**: it holds an advisory HID lock so two

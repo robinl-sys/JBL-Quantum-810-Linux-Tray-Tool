@@ -72,19 +72,101 @@ reports the action (`Battery is at 14% (auto lights-off threshold 15%).`).
 - Works **without** `--enable-controls` (it changes device state via feature
   report `0x4b`); set `--auto-lights-off 0` to disable it.
 
-## Menu overview (with `--enable-controls`)
+## Menu overview
 
-- **Cycle ANC** (off -> on -> talk-through), **Lights on/off** toggle
-- **Sidetone** radio group (off/low/mid/high; read back via `0x5c`, greyed out while muted)
-- **Auto power off** radio group (off/30 min/1 h/2 h; read back via `0x75`)
-- **Lighting** submenu: solid color picker, presets (Red/Green/Blue/White/Teal),
-  per-element (`Logo color...`, `Ring color...`), custom 2x5 segment editor,
-  Speed (0.5x/1x/1.5x), Mode (Breathing/Glitch/Solid/Wave), Reset to factory.
-  See `docs/RGB_Lighting.md`.
+### Quick popup (click the tray icon)
 
-Info rows (always shown when read back): `Battery`, `Est. remaining`, `ANC`,
-`Microphone`, `Game/Chat`, `Lights`, `Sidetone`, `Auto power off`,
-`Auto lights off`, `Serial`, plus **Refresh now** and **Quit**.
+Only what you check from time to time, plus the two most-used quick actions:
+
+```text
+Battery: 45%                  (no last-check age here - that's in Advanced)
+Charging: yes (inferred)      (inferred from the battery trend, see below)
+Game/Chat: balanced (8/16)
+Microphone: on
+────────────
+Cycle ANC (off -> on -> talk-through)   [with --enable-controls]
+Lights: turn off / turn on               [with --enable-controls]
+────────────
+Advanced ▸
+Quit
+```
+
+Without `--enable-controls` the two quick action rows are omitted.
+
+### Advanced submenu (QuantumENGINE-style)
+
+- **Status rows** (disabled info items; no duplicates of the quick popup's
+  battery / charging / mic / game-chat rows, and no serial - that lives in the
+  Lighting Editor): `Last update: 3s ago`, `Est. remaining: ...`, `ANC`,
+  `Lights`, `Sidetone`, `Auto power off`, `Auto lights off`. While charging the
+  estimate row stays `Est. remaining: --` (charging is only shown in the quick
+  popup, never in Advanced).
+- **Audio** (`--enable-controls`): **Cycle ANC** + **Sidetone** radio group
+  (off/low/mid/high; read back via `0x5c`, greyed out while muted)
+- **Lighting Editor…** (`--enable-controls`): opens the Lighting Editor window
+  (see below)
+- **Power** (`--enable-controls`): **Auto power off** radio group
+  (off/30 min/1 h/2 h; read back via `0x75`)
+- **Refresh now**
+
+### Lighting Editor window
+
+Advanced -> **Lighting Editor…** opens one clean, non-modal window with the
+whole lighting setup (no nested submenus):
+
+- **Presets** - Red / Green / Blue / White / Teal (factory) plus **Custom
+  color…** (one color for logo and ring)
+- **Logo / Ring** - five color swatches per element (the per-segment custom
+  editor); clicking a swatch opens the GTK color chooser; **All segments…**
+  sets one color for a whole element
+- **Preview** - a small ring + logo drawing that updates live from the swatches
+  (skipped quietly if the GTK cairo bridge is unavailable)
+- **Effect** - Mode radios (Default / Breathing / Glitch / Solid / Wave) and
+  Speed radios (0.5x / 1x / 1.5x; greyed out while Solid is selected)
+- **Auto lights off** - checkbox **Turn lights off on low battery** plus a
+  **Below ... %** slider (5-25 % in 5 % steps, shown next to the slider).
+  Unchecking disables the feature (`lights_off_threshold = 0`) and greys out
+  the slider; re-checking restores the remembered threshold. Changes apply
+  immediately for this session and refresh the `Auto lights off` row in the
+  Advanced menu; **Reset to factory** does not touch these settings. For a
+  persistent value pass `--auto-lights-off PERCENT` / re-run the installer
+  (the slider covers 5-25 %, the CLI still accepts any 0-100 value, 0 = off).
+- **Serial footer** - bottom-left shows `Serial: <part/serial>` (moves in from
+  the Advanced menu; `Serial: --` until the serial has been read, updated live
+  when it arrives)
+- **Reset to factory** (teal table + 0.5x + Default) and **Close**
+
+The window uses `assets/app-icon.svg` as its icon (`GdkPixbuf` +
+`set_icon`/`set_default_icon`, with `set_icon_from_file` and the installed
+`jbl-quantum810-tray` theme icon as fallbacks); the app also sets
+`prgname`/`program_class` to `jbl-quantum810-tray` so Wayland/X11 match the
+installed desktop entry and show the JBL icon instead of the default one.
+
+Changes are staged and **live-applied** after a short debounce (~350 ms)
+through the same coalescing lighting worker as before (safe clamps, >= 1 s
+between bursts). Closing flushes a pending change. The window is
+single-instance: choosing **Lighting Editor…** again presents the open window.
+Details: `docs/RGB_Lighting.md`.
+
+### Charging status
+
+The dongle does not expose a charging flag over HID (verified, see
+`docs/HID_Reports.md`), so the quick popup infers it from the battery trend:
+
+- `Charging: yes (inferred)` - the battery percentage is rising
+- `Charging: no (inferred)` - the battery percentage is falling
+- `Charging: --` - not enough data / no clear trend yet
+
+The inference uses the last 15 minutes of readings as a quick signal and the
+30-minute regression slope (also used for the runtime estimate) when available.
+
+### Menu icons and `assets/`
+
+The quick popup rows use small SVG icons from `assets/icons/` and the tray
+badge is generated from the hand-editable template `assets/tray-badge.svg`.
+Edit them freely - see `assets/README.md`. Missing icons/assets are skipped
+gracefully (the menu still works, just without icons). Set
+`JBL_TRAY_ASSETS_DIR=/path/to/assets` to load icons from another folder.
 
 ## Installation (recommended) — starts with the system (login)
 
@@ -130,6 +212,7 @@ estimate.
 | Variable | Effect |
 |----------|--------|
 | `JBL_TRAY_PNG_ICON=1` | Use the older PNG badge instead of the generated SVG. |
+| `JBL_TRAY_ASSETS_DIR=/path` | Load the SVG assets (tray badge template, menu icons) from this folder instead of `assets/` next to the script. |
 | `JBL_TRAY_LEGACY_POLLING=1` | Bring back the old 60 s / 5 s / 300 s safety-net polls. **Drains the battery fast** - the headset's own events keep the state fresh; keep this off. |
 | `JBL_TRAY_LEGACY_LIGHTING=1` | Restore the old lighting clear pass + off->on flick recipe. |
 | `JBL_TOOLS_FORCE=1` | Let CLI tools run while the tray holds the HID lock (not recommended). |

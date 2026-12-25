@@ -19,6 +19,8 @@ JBL Quantum 810 - Tray Battery Monitor and tools (Linux)
   itself starts emitting warning sounds.
 - Battery history (CSV) + estimated runtime left computed from the
   battery drain rate.
+- Inferred charging state (battery trend; the dongle has no charging flag).
+- Hand-editable SVG assets live in assets/ (tray badge template + menu icons).
 
 Battery format confirmed in this repo (same for both models):
   [Report ID, Battery%] => 0x08 <0..100>
@@ -29,6 +31,7 @@ from __future__ import annotations
 import argparse
 import errno
 import fcntl
+import hashlib
 import os
 import sys
 import threading
@@ -101,6 +104,18 @@ LIGHT_MODES = {0: 0x02, 1: 0x05}  # mode (M byte; Wave=0x02 Breathing=0x00 Glitc
 LIGHT_SPEEDS = (("0.5x", 0x64), ("1x", 0x4B), ("1.5x", 0x32))
 LIGHT_MODE_NAMES = (("Breathing", 0x00), ("Glitch", 0x03), ("Solid", 0x01), ("Wave", 0x02))
 LIGHT_MODE_SOLID = 0x01  # Solid is a static color - speed has no visible effect
+# Lighting Editor window (GTK): quick color presets (fill both elements) and
+# the debounce used for live-applying changes (milliseconds).
+LIGHT_PRESETS = (("Red", (255, 0, 0)), ("Green", (0, 255, 0)),
+                 ("Blue", (0, 0, 255)), ("White", (255, 255, 255)),
+                 ("Teal (factory)", (0x33, 0xFF, 0xCC)))
+LIGHTING_EDITOR_DEBOUNCE_MS = 350
+# Auto lights-off threshold range offered by the Lighting Editor (percent,
+# 5 % steps). The CLI --auto-lights-off keeps its wider 0..100 semantics (0
+# disables); the editor clamps its slider to this range.
+AUTO_LIGHTS_OFF_MIN_PERCENT = 5
+AUTO_LIGHTS_OFF_MAX_PERCENT = 25
+AUTO_LIGHTS_OFF_STEP_PERCENT = 5
 # Value ranges observed in the QuantumENGINE USB captures (pcaps/), including
 # the newer "Switch between RGB Modes" and "Switch RGB Speeds and Modes"
 # captures. The only value that wedges the lighting MCU into a strobe lockup
@@ -504,6 +519,87 @@ BADGE_LABEL = "JBL"
 # icon. A new name forces the panel to load the updated image.
 BADGE_ICON_VERSION = 2
 BADGE_PNG_PREFIX = f"jbl-quantum-batt-v{BADGE_ICON_VERSION}-"
+SVG_CACHE_PREFIX = "jbl-quantum-svg"
+
+# --- Hand-editable SVG assets ------------------------------------------------
+# All icons the tray draws itself live as plain SVG files in assets/ so
+# maintainers can edit them by hand:
+#   assets/tray-badge.svg     template for the generated tray icon
+#   assets/icons/*.svg        menu icons for the quick popup / advanced menu
+#   assets/app-icon.svg       launcher icon (installed into the icon theme)
+# The folder sits next to this script (install.sh copies it alongside);
+# JBL_TRAY_ASSETS_DIR overrides the lookup location (tests / portable runs).
+# If an asset is missing the code falls back to built-in defaults, so a
+# single-file copy without assets/ still works.
+FALLBACK_BADGE_SVG_TEMPLATE = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" '
+    'viewBox="0 0 128 128">'
+    '<g color="{{INK}}">{{DIGITS}}'
+    '<rect x="10" y="76" width="100" height="44" rx="10" fill="none" '
+    'stroke="{{INK}}" stroke-width="7"/>'
+    '<rect x="113" y="88" width="9" height="20" rx="3" fill="{{INK}}"/>'
+    '<rect x="17" y="83" width="{{BAR_WIDTH}}" height="30" rx="5" '
+    'fill="{{FILL}}"/>'
+    '</g></svg>\n'
+)
+
+
+def _assets_dir() -> str:
+    """Directory holding the hand-editable SVG assets."""
+    override = os.environ.get("JBL_TRAY_ASSETS_DIR")
+    if override:
+        return override
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+
+
+def _asset_path(*parts: str) -> str:
+    return os.path.join(_assets_dir(), *parts)
+
+
+def _read_asset_text(relpath: str) -> Optional[str]:
+    """Read a text asset from assets/ (None when missing/unreadable)."""
+    try:
+        with open(_asset_path(relpath), "r", encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _load_app_icon_pixbuf(size: int = 128):
+    """Load assets/app-icon.svg as a GdkPixbuf (None when unavailable).
+
+    Used to give GTK windows a real icon instead of the theme fallback; the
+    SVG loader comes with GdkPixbuf (librsvg). Local import keeps the tray's
+    gi dependency list unchanged.
+    """
+    try:
+        import gi  # type: ignore
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf  # type: ignore
+        path = _asset_path("app-icon.svg")
+        if os.path.exists(path):
+            return GdkPixbuf.Pixbuf.new_from_file_at_size(path, size, size)
+    except Exception:
+        pass
+    return None
+
+
+def _badge_template() -> str:
+    """Tray badge SVG template (assets/tray-badge.svg, else built-in copy)."""
+    template = _read_asset_text("tray-badge.svg")
+    if template and "{{DIGITS}}" in template and "{{INK}}" in template:
+        return template
+    return FALLBACK_BADGE_SVG_TEMPLATE
+
+
+def _badge_template_hash() -> str:
+    """Short hash of the badge template (part of the cached SVG filename).
+
+    Hand edits to assets/tray-badge.svg therefore invalidate the panel's icon
+    cache immediately instead of showing the old cached SVG.
+    """
+    return hashlib.sha1(_badge_template().encode("utf-8")).hexdigest()[:8]
 
 
 def _badge_png_path(icon_dir: str, percent: int) -> str:
@@ -512,18 +608,26 @@ def _badge_png_path(icon_dir: str, percent: int) -> str:
 
 
 def _prune_stale_badge_pngs(icon_dir: str) -> None:
-    """Delete badge PNGs from older naming schemes/versions.
+    """Delete badge PNG/SVG files from older naming schemes/versions.
 
     The panel caches tray icons by filename, so files from a previous badge
-    version are never reused and would only clutter the cache directory.
+    version or from an older tray-badge.svg template are never reused and
+    would only clutter the cache directory.
     """
+    current_svg_prefix = f"{SVG_CACHE_PREFIX}-v{_badge_template_hash()}-"
     try:
         names = os.listdir(icon_dir)
     except OSError:
         return
     for name in names:
+        stale = False
         if (name.startswith("jbl-quantum-batt") and name.endswith(".png")
                 and not name.startswith(BADGE_PNG_PREFIX)):
+            stale = True
+        if (name.startswith(SVG_CACHE_PREFIX) and name.endswith(".svg")
+                and not name.startswith(current_svg_prefix)):
+            stale = True
+        if stale:
             try:
                 os.remove(os.path.join(icon_dir, name))
             except OSError:
@@ -853,28 +957,33 @@ def _svg_digit_paths(text: str, y: float, h: float, w: float, gap: float, sw: fl
 
 
 def _build_badge_svg(percent: int, dark: bool) -> str:
-    """Square 128x128 icon: percentage digits above a battery whose fill tracks the level."""
+    """Square 128x128 icon: percentage digits above a battery whose fill tracks the level.
+
+    The SVG body comes from assets/tray-badge.svg (hand-editable) with the
+    {{INK}}, {{FILL}}, {{BAR_WIDTH}} and {{DIGITS}} placeholders filled in.
+    Falls back to a built-in copy of the default template when the assets
+    folder is missing.
+    """
     percent = max(0, min(100, int(percent)))
     ink = "#f2f2f2" if dark else "#2b2b2b"
     fill = "#3fbf5a" if percent >= 50 else ("#f0a500" if percent >= 20 else "#e5484d")
     bar_w = 86.0 * percent / 100.0
     digits = _svg_digit_paths(str(percent), y=12, h=48, w=30 if percent < 100 else 22,
                               gap=14 if percent < 100 else 12, sw=8)
-    bar = (f'<rect x="17" y="83" width="{bar_w:.1f}" height="30" rx="5" fill="{fill}"/>'
-           if percent > 0 else "")
-    return (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
-        '<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">'
-        f'<g color="{ink}">{digits}'
-        f'<rect x="10" y="76" width="100" height="44" rx="10" fill="none" '
-        f'stroke="{ink}" stroke-width="7"/>'
-        f'<rect x="113" y="88" width="9" height="20" rx="3" fill="{ink}"/>'
-        f'{bar}</g></svg>\n'
-    )
+    return (_badge_template()
+            .replace("{{INK}}", ink)
+            .replace("{{FILL}}", fill)
+            .replace("{{BAR_WIDTH}}", f"{bar_w:.1f}")
+            .replace("{{DIGITS}}", digits))
 
 
 def _badge_svg_path(icon_dir: str, percent: int, dark: bool) -> str:
-    return os.path.join(icon_dir, f"jbl-quantum-svg-{'dark' if dark else 'light'}-{percent}.svg")
+    """Cached SVG path; the template hash forces a new name after asset edits."""
+    return os.path.join(
+        icon_dir,
+        f"{SVG_CACHE_PREFIX}-v{_badge_template_hash()}-"
+        f"{'dark' if dark else 'light'}-{percent}.svg",
+    )
 
 
 def _write_badge_svg(percent: int, path: str, dark: bool) -> bool:
@@ -958,6 +1067,7 @@ class BatteryHistory:
     WINDOW_SECONDS = 30 * 60  # regression window
     MIN_SPAN_SECONDS = 5 * 60  # minimum data span for an estimate
     MIN_RATE = 0.5  # |%/h| below this counts as "no clear trend"
+    CHARGING_WINDOW_SECONDS = 15 * 60  # short trend window for charging inference
 
     def __init__(self, csv_path: str = HISTORY_CSV, enabled: bool = True):
         self.csv_path = csv_path
@@ -1042,6 +1152,32 @@ class BatteryHistory:
             return None
         return sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / denom
 
+    def charging_inferred(self) -> Optional[bool]:
+        """Inferred charging state from the battery trend.
+
+        The dongle does not expose a charging flag over HID (verified, see
+        docs/HID_Reports.md), so charging is inferred: True = charging
+        (battery rising), False = on battery (falling), None = not enough
+        data / no clear trend yet.
+        """
+        rate = self.drain_rate_per_hour()
+        if rate is not None:
+            if rate >= self.MIN_RATE:
+                return True
+            if rate <= -self.MIN_RATE:
+                return False
+        # Short-window fallback before the regression window has enough span:
+        # any net change of >= 1 % within the recent window counts as a trend.
+        now = time.time()
+        window = [s for s in self._samples if s[0] >= now - self.CHARGING_WINDOW_SECONDS]
+        if len(window) >= 2 and window[-1][0] > window[0][0]:
+            delta = window[-1][1] - window[0][1]
+            if delta >= 1:
+                return True
+            if delta <= -1:
+                return False
+        return None
+
     def summary(self, percent: Optional[int]) -> tuple:
         """(menu_line, tooltip_line) derived from the current drain rate."""
         rate = self.drain_rate_per_hour()
@@ -1052,9 +1188,10 @@ class BatteryHistory:
             return (f"Est. remaining: ~{left} ({rate:+.1f}%/h)",
                     f"Drain rate: {rate:+.1f}%/h -> est. ~{left} left")
         if rate >= self.MIN_RATE:
-            # Charging is not exposed over HID (verified); a rising battery
-            # is the closest observable signal, so mark it as inferred.
-            return "Charging", "Battery level is rising (charging?)"
+            # Charging is shown in the quick popup from the battery trend (no
+            # HID flag exists); keep the Advanced estimate row neutral while
+            # charging so it does not repeat "Charging".
+            return None, None
         return None, f"Drain rate: {rate:+.1f}%/h"
 
 
@@ -1687,6 +1824,18 @@ class BatteryTrayApp:
 
         self.Gtk, self.GLib, self.Gdk, self.AppIndicator = _import_appindicator()
 
+        # Match the installed desktop entry / icon ("jbl-quantum810-tray") so
+        # Wayland/X11 compositors resolve the app icon for our windows instead
+        # of falling back to the default theme icon.
+        try:
+            self.GLib.set_prgname("jbl-quantum810-tray")
+        except Exception:
+            pass
+        try:
+            self.Gdk.set_program_class("jbl-quantum810-tray")
+        except Exception:
+            pass
+
         self.last_sample: Optional[BatterySample] = None
         self.last_mute_sample: Optional[MuteSample] = None
         self.last_status_sample: Optional[StatusSample] = None
@@ -1725,6 +1874,8 @@ class BatteryTrayApp:
         # mode None = factory per-element default (logo 0x02 / ring 0x05).
         self._lighting_tempo = LIGHT_TEMPO
         self._lighting_mode: Optional[int] = None
+        # Lighting Editor window state (None while closed; dict while open).
+        self._lighting_editor: Optional[dict] = None
 
         # Desktop notifications (low battery, dongle connect/disconnect;
         # mute changes only with --notify-mute) + battery history/estimate.
@@ -1732,12 +1883,20 @@ class BatteryTrayApp:
         self.notify_mute = notify_mute
         self._alerted_levels: set = set()
         self.history = BatteryHistory()
+        # Inferred charging state (True = charging, False = on battery,
+        # None = no clear trend yet). Sticky: only replaced by a new trend.
+        self._charging_inferred: Optional[bool] = None
 
         # Automatic lights-off on low battery (feature 0x4b; default 15%,
         # 0 disables). Fires once per downward crossing and re-arms once the
         # battery recovers LIGHTS_OFF_REARM_MARGIN above the threshold.
         self.lights_off_threshold = max(0, min(100, int(lights_off_threshold)))
         self._lights_off_fired = False
+        # Last non-zero threshold: the Lighting Editor slider position while
+        # the feature is disabled (0 = disabled keeps the remembered value).
+        self._lights_off_threshold_last = (self.lights_off_threshold
+                                           if self.lights_off_threshold > 0
+                                           else LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT)
 
         self.hidraw_reader: Optional[HidrawBatteryReader] = None
         # Keep `pyusb_detach` for CLI compatibility, but the default behavior
@@ -1854,69 +2013,124 @@ class BatteryTrayApp:
                 icon="audio-headset-symbolic",
             )
 
+    def _menu_icon(self, name: str):
+        """Gtk.Image from assets/icons/<name>.svg, or None when unavailable."""
+        path = _asset_path("icons", f"{name}.svg")
+        if not os.path.exists(path):
+            return None
+        try:
+            return self.Gtk.Image.new_from_file(path)
+        except Exception:
+            return None
+
+    def _make_menu_item(self, label: str, icon: Optional[str] = None):
+        """MenuItem, optionally with an icon from assets/icons/<icon>.svg.
+
+        Falls back to a plain Gtk.MenuItem when ImageMenuItem or the asset is
+        unavailable, so the menu works without the assets folder.
+        """
+        if icon is not None:
+            try:
+                item = self.Gtk.ImageMenuItem(label=label)
+                image = self._menu_icon(icon)
+                if image is not None:
+                    item.set_image(image)
+                    try:
+                        item.set_always_show_image(True)
+                    except Exception:
+                        pass
+                return item
+            except Exception:
+                pass
+        return self.Gtk.MenuItem(label=label)
+
     def _build_menu(self):
         menu = self.Gtk.Menu()
 
-        self._status_item = self.Gtk.MenuItem(label="Battery: --%")
+        # --- Quick popup -----------------------------------------------------
+        # Only what is checked at a glance: battery %, charging state,
+        # game/chat balance, mic/mute state and (with --enable-controls) the
+        # two most-used quick actions. Everything else lives in Advanced.
+        self._status_item = self._make_menu_item("Battery: --%", icon="battery")
         self._status_item.set_sensitive(False)
         menu.append(self._status_item)
+
+        # Charging state (inferred from the battery trend - the dongle does
+        # not expose a charging flag over HID, see docs/HID_Reports.md).
+        self._menu_charging_item = self._make_menu_item("Charging: --", icon="charging")
+        self._menu_charging_item.set_sensitive(False)
+        menu.append(self._menu_charging_item)
+
+        self._menu_mix_item = self._make_menu_item("Game/Chat: --", icon="game-chat")
+        self._menu_mix_item.set_sensitive(False)
+        menu.append(self._menu_mix_item)
+
+        self._menu_mic_item = self._make_menu_item("Microphone: --", icon="microphone")
+        self._menu_mic_item.set_sensitive(False)
+        menu.append(self._menu_mic_item)
+
+        if self.enable_controls:
+            # Quick actions (state-changing, opt-in via --enable-controls).
+            menu.append(self.Gtk.SeparatorMenuItem())
+
+            anc_item = self._make_menu_item("Cycle ANC (off -> on -> talk-through)", icon="anc")
+            anc_item.connect("activate", lambda *_: self._cycle_anc())
+            menu.append(anc_item)
+
+            self._menu_lights_toggle_item = self._make_menu_item("Lights: toggle", icon="lights")
+            self._menu_lights_toggle_item.connect("activate", lambda *_: self._toggle_lights())
+            menu.append(self._menu_lights_toggle_item)
+
+        menu.append(self.Gtk.SeparatorMenuItem())
+
+        # --- Advanced submenu (QuantumENGINE-style categories) ----------------
+        advanced_menu = self.Gtk.Menu()
+
+        # Status read-out for everything the quick popup leaves out. Battery %,
+        # charging, mic and game/chat are already in the quick popup (no
+        # duplicates here) - only the last-check freshness is kept.
+        self._adv_updated_item = self.Gtk.MenuItem(label="Last update: --")
+        self._adv_updated_item.set_sensitive(False)
+        advanced_menu.append(self._adv_updated_item)
 
         # Estimated runtime left (from the battery drain history; stays at
         # "--" until enough data has been collected).
         self._menu_estimate_item = self.Gtk.MenuItem(label="Est. remaining: --")
         self._menu_estimate_item.set_sensitive(False)
-        menu.append(self._menu_estimate_item)
+        advanced_menu.append(self._menu_estimate_item)
 
         # Extra headset state (Quantum 810 event map):
         self._menu_anc_item = self.Gtk.MenuItem(label="ANC: --")
         self._menu_anc_item.set_sensitive(False)
-        menu.append(self._menu_anc_item)
-
-        self._menu_mic_item = self.Gtk.MenuItem(label="Microphone: --")
-        self._menu_mic_item.set_sensitive(False)
-        menu.append(self._menu_mic_item)
-
-        self._menu_mix_item = self.Gtk.MenuItem(label="Game/Chat: --")
-        self._menu_mix_item.set_sensitive(False)
-        menu.append(self._menu_mix_item)
+        advanced_menu.append(self._menu_anc_item)
 
         self._menu_lights_item = self.Gtk.MenuItem(label="Lights: --")
         self._menu_lights_item.set_sensitive(False)
-        menu.append(self._menu_lights_item)
+        advanced_menu.append(self._menu_lights_item)
 
         self._menu_sidetone_item = self.Gtk.MenuItem(label="Sidetone: --")
         self._menu_sidetone_item.set_sensitive(False)
-        menu.append(self._menu_sidetone_item)
+        advanced_menu.append(self._menu_sidetone_item)
 
         self._menu_auto_power_off_item = self.Gtk.MenuItem(label="Auto power off: --")
         self._menu_auto_power_off_item.set_sensitive(False)
-        menu.append(self._menu_auto_power_off_item)
+        advanced_menu.append(self._menu_auto_power_off_item)
 
         # Auto lights-off threshold info row (feature 0x4b on low battery).
         self._menu_auto_lights_off_item = self.Gtk.MenuItem(label="Auto lights off: --")
         self._menu_auto_lights_off_item.set_sensitive(False)
-        menu.append(self._menu_auto_lights_off_item)
-
-        self._menu_serial_item = self.Gtk.MenuItem(label="Serial: --")
-        self._menu_serial_item.set_sensitive(False)
-        menu.append(self._menu_serial_item)
-
-        item_refresh = self.Gtk.MenuItem(label="Refresh now")
-        item_refresh.connect("activate", lambda *_: self._force_refresh())
-        menu.append(item_refresh)
+        advanced_menu.append(self._menu_auto_lights_off_item)
 
         if self.enable_controls:
-            # State-changing controls (opt-in via --enable-controls).
-            ctrl_sep = self.Gtk.SeparatorMenuItem()
-            menu.append(ctrl_sep)
+            # State-changing controls (opt-in via --enable-controls), grouped
+            # like QuantumENGINE: Audio, Lighting, Power.
+            advanced_menu.append(self.Gtk.SeparatorMenuItem())
 
-            anc_item = self.Gtk.MenuItem(label="Cycle ANC (off -> on -> talk-through)")
-            anc_item.connect("activate", lambda *_: self._cycle_anc())
-            menu.append(anc_item)
-
-            self._menu_lights_toggle_item = self.Gtk.MenuItem(label="Lights: toggle")
-            self._menu_lights_toggle_item.connect("activate", lambda *_: self._toggle_lights())
-            menu.append(self._menu_lights_toggle_item)
+            # Audio: ANC cycle + sidetone level.
+            audio_menu = self.Gtk.Menu()
+            audio_anc_item = self.Gtk.MenuItem(label="Cycle ANC (off -> on -> talk-through)")
+            audio_anc_item.connect("activate", lambda *_: self._cycle_anc())
+            audio_menu.append(audio_anc_item)
 
             # Radio items so the submenu marks the level read back via 0x5c.
             sidetone_menu = self.Gtk.Menu()
@@ -1934,7 +2148,11 @@ class BatteryTrayApp:
             sidetone_item = self.Gtk.MenuItem(label="Sidetone")
             sidetone_item.set_submenu(sidetone_menu)
             self._sidetone_menu_item = sidetone_item
-            menu.append(sidetone_item)
+            audio_menu.append(sidetone_item)
+            audio_item = self.Gtk.MenuItem(label="Audio")
+            audio_item.set_submenu(audio_menu)
+            self._audio_menu_item = audio_item
+            advanced_menu.append(audio_item)
 
             # Auto power off / power saving: radio items (Off/30 min/1 h/2 h)
             # written as feature 0x75 (value = timeout in 5-minute units).
@@ -1950,87 +2168,36 @@ class BatteryTrayApp:
                 sub.connect("activate", lambda _w, v=value: self._on_auto_power_off_radio(v))
                 auto_menu.append(sub)
                 self._auto_power_off_radio_items[value] = sub
-            auto_item = self.Gtk.MenuItem(label="Auto power off")
-            auto_item.set_submenu(auto_menu)
-            self._auto_power_off_menu_item = auto_item
-            menu.append(auto_item)
+            # (the Power submenu wrapping auto_menu is appended after Lighting)
 
-            # RGB lighting (logo + ring elements, Quantum 810): solid color,
-            # per-element color, or a per-segment custom editor. Applies as a
-            # breathing-style color effect.
-            lighting_menu = self.Gtk.Menu()
-            pick_item = self.Gtk.MenuItem(label="Solid color…")
-            pick_item.connect("activate", lambda *_: self._pick_lighting_color())
-            lighting_menu.append(pick_item)
-            for name, rgb in (("Red", (255, 0, 0)), ("Green", (0, 255, 0)),
-                              ("Blue", (0, 0, 255)), ("White", (255, 255, 255)),
-                              ("Teal (factory)", (0x33, 0xFF, 0xCC))):
-                preset = self.Gtk.MenuItem(label=f"Color: {name}")
-                preset.connect("activate", lambda _w, c=rgb: self._set_lighting_color(c))
-                lighting_menu.append(preset)
-            lighting_menu.append(self.Gtk.SeparatorMenuItem())
-            logo_item = self.Gtk.MenuItem(label="Logo color…")
-            logo_item.connect("activate", lambda *_: self._pick_lighting_color(0))
-            lighting_menu.append(logo_item)
-            ring_item = self.Gtk.MenuItem(label="Ring color…")
-            ring_item.connect("activate", lambda *_: self._pick_lighting_color(1))
-            lighting_menu.append(ring_item)
-            lighting_menu.append(self.Gtk.SeparatorMenuItem())
-            segments_item = self.Gtk.MenuItem(label="Custom (segments)…")
-            segments_item.connect("activate", lambda *_: self._edit_lighting_segments())
-            lighting_menu.append(segments_item)
-            lighting_menu.append(self.Gtk.SeparatorMenuItem())
-            # Speed (0x4c tempo byte) - radio group; 2x (0x19) is omitted.
-            speed_menu = self.Gtk.Menu()
-            self._lighting_speed_items = {}
-            speed_group = None
-            for name, value in LIGHT_SPEEDS:
-                it = self.Gtk.RadioMenuItem(label=f"Speed: {name}")
-                if speed_group is not None:
-                    it.join_group(speed_group)
-                else:
-                    speed_group = it
-                it.connect("activate", lambda _w, v=value: self._on_lighting_speed_radio(v))
-                speed_menu.append(it)
-                self._lighting_speed_items[value] = it
-            speed_item = self.Gtk.MenuItem(label="Speed")
-            speed_item.set_submenu(speed_menu)
-            lighting_menu.append(speed_item)
-            self._speed_menu_item = speed_item
-            # Mode (0x4d M byte) - radio group; "Default" = factory per-element.
-            mode_menu = self.Gtk.Menu()
-            self._lighting_mode_items = {}
-            mode_group = None
-            for name, value in (("Default", None),) + LIGHT_MODE_NAMES:
-                it = self.Gtk.RadioMenuItem(label=f"Mode: {name}")
-                if mode_group is not None:
-                    it.join_group(mode_group)
-                else:
-                    mode_group = it
-                it.connect("activate", lambda _w, v=value: self._on_lighting_mode_radio(v))
-                mode_menu.append(it)
-                self._lighting_mode_items[value] = it
-            mode_item = self.Gtk.MenuItem(label="Mode")
-            mode_item.set_submenu(mode_menu)
-            lighting_menu.append(mode_item)
-            # Mark the current speed/mode (defaults: 0.5x / factory).
-            self._lighting_radios_syncing = True
-            try:
-                self._lighting_speed_items[LIGHT_TEMPO].set_active(True)
-                self._lighting_mode_items[None].set_active(True)
-            finally:
-                self._lighting_radios_syncing = False
-            reset_item = self.Gtk.MenuItem(label="Reset to factory")
-            reset_item.connect("activate", lambda *_: self._set_lighting(self._factory_lighting_table()))
-            lighting_menu.append(reset_item)
-            lighting_item = self.Gtk.MenuItem(label="Lighting")
-            lighting_item.set_submenu(lighting_menu)
-            menu.append(lighting_item)
+            # Lighting: opens the Lighting Editor window (presets,
+            # per-segment colors for logo + ring, preview, effect mode/speed,
+            # reset to factory) - one clean window instead of nested submenus.
+            lighting_item = self._make_menu_item("Lighting Editor…", icon="lights")
+            lighting_item.connect("activate", lambda *_: self._open_lighting_editor())
+            self._lighting_editor_item = lighting_item
+            advanced_menu.append(lighting_item)
 
-        item_sep = self.Gtk.SeparatorMenuItem()
-        menu.append(item_sep)
+            # Power: auto power off / power saving timeout.
+            power_item = self.Gtk.MenuItem(label="Power")
+            power_item.set_submenu(auto_menu)
+            self._power_menu_item = power_item
+            advanced_menu.append(power_item)
 
-        item_quit = self.Gtk.MenuItem(label="Quit")
+        advanced_menu.append(self.Gtk.SeparatorMenuItem())
+
+        item_refresh = self._make_menu_item("Refresh now", icon="refresh")
+        item_refresh.connect("activate", lambda *_: self._force_refresh())
+        advanced_menu.append(item_refresh)
+
+        advanced_item = self._make_menu_item("Advanced", icon="advanced")
+        advanced_item.set_submenu(advanced_menu)
+        self._advanced_menu_item = advanced_item
+        menu.append(advanced_item)
+
+        menu.append(self.Gtk.SeparatorMenuItem())
+
+        item_quit = self._make_menu_item("Quit")
         item_quit.connect("activate", lambda *_: self._quit())
         menu.append(item_quit)
 
@@ -2149,18 +2316,6 @@ class BatteryTrayApp:
         finally:
             self._auto_power_off_radios_syncing = False
 
-    def _on_lighting_speed_radio(self, value: int) -> None:
-        """Menu handler; ignores the programmatic radio sync."""
-        if getattr(self, "_lighting_radios_syncing", False):
-            return
-        self._set_lighting_speed(value)
-
-    def _on_lighting_mode_radio(self, value: Optional[int]) -> None:
-        """Menu handler; ignores the programmatic radio sync."""
-        if getattr(self, "_lighting_radios_syncing", False):
-            return
-        self._set_lighting_mode(value)
-
     def _factory_lighting_table(self) -> dict:
         """Build a fresh factory-default lighting table (logo + ring)."""
         return {
@@ -2169,39 +2324,116 @@ class BatteryTrayApp:
             for element in LIGHT_ELEMENTS
         }
 
-    def _set_lighting_color(self, rgb: tuple, element: Optional[int] = None) -> None:
-        """Apply one color to every segment of an element (None = both).
+    # -- Lighting Editor (GTK window; only reachable with --enable-controls) --
 
-        Thin wrapper over _set_lighting for the solid-color presets and the
-        per-element color pickers.
-        """
-        elements = LIGHT_ELEMENTS if element is None else (element,)
-        table = {el: list(self._lighting_table[el]) for el in LIGHT_ELEMENTS}
-        for el in elements:
-            table[el] = [tuple(rgb)] * LIGHT_SEGMENTS
+    def _lighting_editor_schedule_apply(self) -> None:
+        """Debounce live applies so a burst of edits results in one write."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return
+        try:
+            if editor.get("apply_source"):
+                self.GLib.source_remove(editor["apply_source"])
+        except Exception:
+            pass
+        editor["apply_source"] = self.GLib.timeout_add(
+            LIGHTING_EDITOR_DEBOUNCE_MS, self._lighting_editor_flush)
+
+    def _lighting_editor_flush(self):
+        """Debounced live apply: stage the window state to the headset."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return False
+        editor["apply_source"] = 0
+        if editor.get("loading"):
+            return False
+        self._apply_lighting_editor_state()
+        return False
+
+    def _lighting_editor_mode_toggled(self, *_args) -> None:
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None or editor.get("loading"):
+            return
+        self._lighting_editor_update_speed_sensitive()
+        self._lighting_editor_schedule_apply()
+
+    def _lighting_editor_speed_toggled(self, *_args) -> None:
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None or editor.get("loading"):
+            return
+        self._lighting_editor_schedule_apply()
+
+    def _lighting_editor_color_changed(self, element: int, index: int) -> None:
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None or editor.get("loading"):
+            return
+        self._lighting_editor_request_preview_redraw()
+        self._lighting_editor_schedule_apply()
+
+    def _lighting_editor_update_speed_sensitive(self) -> None:
+        """Grey out the Speed radios when Solid is selected (speed no-op)."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return
+        solid = self._lighting_editor_selected_mode() == LIGHT_MODE_SOLID
+        for rb in editor["speed_radios"].values():
+            try:
+                rb.set_sensitive(not solid)
+            except Exception:
+                pass
+
+    def _lighting_editor_selected_mode(self) -> Optional[int]:
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return self._lighting_mode
+        for value, rb in editor["mode_radios"].items():
+            try:
+                if rb.get_active():
+                    return value
+            except Exception:
+                pass
+        return self._lighting_mode
+
+    def _lighting_editor_selected_tempo(self) -> int:
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return self._lighting_tempo
+        for value, rb in editor["speed_radios"].items():
+            try:
+                if rb.get_active():
+                    return value
+            except Exception:
+                pass
+        return self._lighting_tempo
+
+    def _lighting_editor_read_table(self) -> dict:
+        """Read the 2 x 5 color buttons into a lighting table."""
+        editor = self._lighting_editor
+        table = {}
+        for el in LIGHT_ELEMENTS:
+            table[el] = []
+            for i in range(LIGHT_SEGMENTS):
+                btn = editor["color_buttons"].get((el, i))
+                if btn is None:
+                    table[el].append(tuple(self._lighting_table[el][i]))
+                    continue
+                rgba = btn.get_rgba()
+                table[el].append((int(round(rgba.red * 255)),
+                                  int(round(rgba.green * 255)),
+                                  int(round(rgba.blue * 255))))
+        return table
+
+    def _apply_lighting_editor_state(self) -> None:
+        """Push the Lighting Editor window's state to the headset."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return
+        table = self._lighting_editor_read_table()
+        tempo = self._lighting_editor_selected_tempo()
+        mode = self._lighting_editor_selected_mode()
+        self._lighting_tempo = _clamp_light_tempo(tempo)
+        self._lighting_mode = None if mode is None else _clamp_light_mode(mode)
         self._set_lighting(table)
-
-    def _set_lighting_speed(self, value: int) -> None:
-        """Set the lighting speed (0x4c tempo byte) and re-apply the table."""
-        self._lighting_tempo = _clamp_light_tempo(value)
-        self._set_lighting(self._lighting_table)
-
-    def _set_lighting_mode(self, value: Optional[int]) -> None:
-        """Set the lighting mode (0x4d M byte) and re-apply the table.
-
-        None restores the factory per-element default (logo 0x02 / ring 0x05);
-        a specific value is applied uniformly to both elements (matching
-        QuantumENGINE, which sends the same M byte to logo and ring).
-        """
-        self._lighting_mode = None if value is None else _clamp_light_mode(value)
-        self._update_lighting_speed_sensitive()
-        self._set_lighting(self._lighting_table)
-
-    def _update_lighting_speed_sensitive(self) -> None:
-        """Grey out the Speed menu when Solid is selected (speed is a no-op)."""
-        item = getattr(self, "_speed_menu_item", None)
-        if item is not None:
-            item.set_sensitive(self._lighting_mode != LIGHT_MODE_SOLID)
 
     def _set_lighting(self, table: dict) -> None:
         """Write a per-element lighting table (logo + ring; each a list of
@@ -2363,75 +2595,605 @@ class BatteryTrayApp:
                  f"(attempt {attempt + 1}/{retries}, read-back 0x4a={echoed})")
         return False
 
-    def _pick_lighting_color(self, element: Optional[int] = None) -> None:
-        """Open a color chooser and apply the picked color.
-
-        `element` None = both logo and ring; 0 = logo, 1 = ring. The picked
-        color is written to every segment of the target element(s).
-        """
-        label = "logo + ring" if element is None else ("logo" if element == 0 else "ring")
-        dialog = self.Gtk.ColorChooserDialog(title=f"{self._model_name} lighting color ({label})")
-        dialog.set_use_alpha(False)
+    def _open_lighting_editor(self) -> None:
+        """Open the Lighting Editor window (or present the existing one)."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is not None:
+            try:
+                editor["dialog"].present()
+                return
+            except Exception:
+                self._lighting_editor = None
         try:
-            if dialog.run() == self.Gtk.ResponseType.OK:
-                rgba = dialog.get_rgba()
-                rgb = (int(round(rgba.red * 255)),
-                       int(round(rgba.green * 255)),
-                       int(round(rgba.blue * 255)))
-                self._set_lighting_color(rgb, element)
-        finally:
-            dialog.destroy()
+            self._build_lighting_editor()
+        except Exception as e:
+            _log(f"Lighting Editor unavailable: {e}")
 
-    def _edit_lighting_segments(self) -> None:
-        """Open a 2x5 grid of color buttons (logo + ring x 5 segments).
+    def _lighting_editor_section_label(self, text: str):
+        """Bold section heading for the Lighting Editor window."""
+        lab = self.Gtk.Label()
+        try:
+            lab.set_markup(f"<b>{text}</b>")
+        except Exception:
+            lab.set_label(text)
+        try:
+            lab.set_xalign(0.0)
+        except Exception:
+            pass
+        return lab
 
-        Apply writes the per-segment colors back as a lighting table; Reset
-        to factory restores the QuantumENGINE default (teal + magenta accent).
+    def _build_lighting_editor(self) -> None:
+        """Build the Lighting Editor window.
+
+        Layout: presets row -> per-segment color swatches for logo + ring
+        (with a ring/logo preview) -> effect mode/speed radios. Changes are
+        staged in the window and live-applied after a short debounce through
+        the existing _set_lighting() worker (coalesced, clamps applied).
         """
-        dialog = self.Gtk.Dialog(title=f"{self._model_name} lighting segments",
-                                 modal=True)
-        dialog.add_button("Cancel", self.Gtk.ResponseType.CANCEL)
+        Gtk = self.Gtk
+        dialog = Gtk.Dialog(title=f"Lighting Editor - {self._model_name}", modal=False)
+        try:
+            dialog.set_default_size(560, 420)
+        except Exception:
+            pass
+        self._set_window_icon(dialog)
         dialog.add_button("Reset to factory", 1)
-        dialog.add_button("Apply", self.Gtk.ResponseType.OK)
+        dialog.add_button("Close", Gtk.ResponseType.CLOSE)
+
+        editor = {
+            "dialog": dialog,
+            "color_buttons": {},
+            "preset_buttons": [],
+            "mode_radios": {},
+            "speed_radios": {},
+            "auto_lights_check": None,
+            "auto_lights_scale": None,
+            "auto_lights_value": None,
+            "serial_label": None,
+            "preview": None,
+            "loading": True,
+            "apply_source": 0,
+        }
+        self._lighting_editor = editor
+
         box = dialog.get_content_area()
-        box.set_border_width(12)
-        grid = self.Gtk.Grid()
-        grid.set_column_spacing(8)
+        box.set_border_width(16)
+        box.set_spacing(12)
+
+        self._lighting_editor_add_presets(box, editor)
+        box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+        self._lighting_editor_add_colors(box, editor)
+        box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+        self._lighting_editor_add_effect(box, editor)
+        box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+        self._lighting_editor_add_auto_lights(box, editor)
+        self._lighting_editor_add_footer(box, editor)
+
+        dialog.connect("response", self._on_lighting_editor_response)
+        dialog.connect("delete-event", self._on_lighting_editor_delete)
+        dialog.show_all()
+        self._lighting_editor_load_state()
+
+    def _lighting_editor_add_presets(self, box, editor: dict) -> None:
+        """Presets row: solid-color buttons + custom color chooser."""
+        Gtk = self.Gtk
+        box.pack_start(self._lighting_editor_section_label("Presets"), False, False, 0)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for name, rgb in LIGHT_PRESETS:
+            btn = Gtk.Button()
+            lbl = Gtk.Label()
+            hexcol = "#%02x%02x%02x" % tuple(rgb)
+            try:
+                lbl.set_markup(f'<span foreground="{hexcol}">●</span> {name}')
+            except Exception:
+                lbl.set_label(f"● {name}")
+            btn.add(lbl)
+            btn.set_tooltip_text(f"Apply {name} to logo and ring")
+            btn.connect("clicked", lambda _w, c=rgb: self._lighting_editor_apply_preset(c))
+            row.pack_start(btn, False, False, 0)
+            editor["preset_buttons"].append(btn)
+        custom_btn = Gtk.Button(label="Custom color…")
+        custom_btn.set_tooltip_text("Pick one color for logo and ring")
+        custom_btn.connect("clicked", lambda *_: self._lighting_editor_pick_both_color())
+        row.pack_start(custom_btn, False, False, 0)
+        box.pack_start(row, False, False, 0)
+
+    def _lighting_editor_add_colors(self, box, editor: dict) -> None:
+        """Color rows: 5 segment swatches per element + optional preview."""
+        Gtk = self.Gtk
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        grid = Gtk.Grid()
         grid.set_row_spacing(8)
-        labels = {0: "Logo", 1: "Ring"}
-        buttons = {}  # (element, index) -> Gtk.ColorButton
+        grid.set_column_spacing(8)
+        element_names = {0: "Logo", 1: "Ring"}
         for el in LIGHT_ELEMENTS:
-            lab = self.Gtk.Label(label=labels[el])
-            lab.set_halign(self.Gtk.Align.START)
-            grid.attach(lab, 0, el, 1, 1)
-            for i in range(LIGHT_SEGMENTS):
-                btn = self.Gtk.ColorButton()
+            grid.attach(self._lighting_editor_section_label(element_names[el]), 0, el, 1, 1)
+            for idx in range(LIGHT_SEGMENTS):
+                btn = Gtk.ColorButton()
                 btn.set_use_alpha(False)
-                r, g, b = self._lighting_table[el][i]
-                btn.set_rgba(self.Gdk.RGBA(r / 255.0, g / 255.0, b / 255.0, 1.0))
-                btn.set_tooltip_text(f"{labels[el]} segment {i + 1}")
-                grid.attach(btn, i + 1, el, 1, 1)
-                buttons[(el, i)] = btn
-        box.pack_start(grid, True, True, 0)
-        box.show_all()
+                btn.set_tooltip_text(f"{element_names[el]} segment {idx + 1}")
+                btn.connect("color-set",
+                            lambda _b, e=el, i=idx: self._lighting_editor_color_changed(e, i))
+                grid.attach(btn, idx + 1, el, 1, 1)
+                editor["color_buttons"][(el, idx)] = btn
+            all_btn = Gtk.Button(label="All segments…")
+            all_btn.set_tooltip_text(f"Pick one color for all {element_names[el]} segments")
+            all_btn.connect("clicked",
+                            lambda _w, e=el: self._lighting_editor_pick_element_color(e))
+            grid.attach(all_btn, LIGHT_SEGMENTS + 1, el, 1, 1)
+        row.pack_start(grid, False, False, 0)
+        try:
+            import cairo  # noqa: F401  (GTK cairo bridge needed for DrawingArea)
+            preview = Gtk.DrawingArea()
+            preview.set_size_request(150, 150)
+            preview.set_tooltip_text("Preview of logo (center) and ring segments")
+            preview.connect("draw", self._lighting_editor_draw_preview)
+            editor["preview"] = preview
+            row.pack_end(preview, True, True, 0)
+        except Exception:
+            editor["preview"] = None
+        box.pack_start(row, False, False, 0)
 
-        def read_table() -> dict:
-            table = {}
+    def _lighting_editor_add_effect(self, box, editor: dict) -> None:
+        """Effect section: mode radio row + speed radio row."""
+        Gtk = self.Gtk
+        box.pack_start(self._lighting_editor_section_label("Effect"), False, False, 0)
+
+        mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        mode_title = Gtk.Label(label="Mode")
+        try:
+            mode_title.set_xalign(0.0)
+        except Exception:
+            pass
+        mode_row.pack_start(mode_title, False, False, 0)
+        mode_group = None
+        for name, value in (("Default", None),) + LIGHT_MODE_NAMES:
+            rb = Gtk.RadioButton(label=name)
+            if mode_group is not None:
+                rb.join_group(mode_group)
+            else:
+                mode_group = rb
+            rb.connect("toggled", self._lighting_editor_mode_toggled)
+            mode_row.pack_start(rb, False, False, 0)
+            editor["mode_radios"][value] = rb
+        box.pack_start(mode_row, False, False, 0)
+
+        speed_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        speed_title = Gtk.Label(label="Speed")
+        try:
+            speed_title.set_xalign(0.0)
+        except Exception:
+            pass
+        speed_row.pack_start(speed_title, False, False, 0)
+        speed_group = None
+        for name, value in LIGHT_SPEEDS:
+            rb = Gtk.RadioButton(label=name)
+            if speed_group is not None:
+                rb.join_group(speed_group)
+            else:
+                speed_group = rb
+            rb.connect("toggled", self._lighting_editor_speed_toggled)
+            speed_row.pack_start(rb, False, False, 0)
+            editor["speed_radios"][value] = rb
+        box.pack_start(speed_row, False, False, 0)
+
+    def _set_window_icon(self, window) -> None:
+        """Give a GTK window the JBL app icon (assets/app-icon.svg).
+
+        Several fallbacks: GTK's set_icon_from_file can fail silently (no SVG
+        pixbuf loader) and Wayland compositors resolve the window icon from
+        the app id (prgname / desktop file) rather than per-window icons.
+        """
+        pixbuf = _load_app_icon_pixbuf(128)
+        if pixbuf is not None:
+            for apply_icon in (lambda: window.set_icon(pixbuf),
+                               lambda: self.Gtk.Window.set_default_icon(pixbuf)):
+                try:
+                    apply_icon()
+                except Exception:
+                    pass
+        try:
+            icon_path = _asset_path("app-icon.svg")
+            if os.path.exists(icon_path):
+                window.set_icon_from_file(icon_path)
+        except Exception:
+            pass
+        try:
+            window.set_icon_name("jbl-quantum810-tray")
+        except Exception:
+            pass
+        try:
+            self.Gtk.Window.set_default_icon_name("jbl-quantum810-tray")
+        except Exception:
+            pass
+
+    def _lighting_editor_add_footer(self, box, editor: dict) -> None:
+        """Bottom-left footer with the headset serial / part number."""
+        Gtk = self.Gtk
+        box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        serial = Gtk.Label(label=f"Serial: {getattr(self, '_serial', None) or '--'}")
+        try:
+            serial.set_xalign(0.0)
+        except Exception:
+            pass
+        try:
+            serial.set_tooltip_text("Headset serial / part number")
+        except Exception:
+            pass
+        row.pack_start(serial, False, False, 0)
+        editor["serial_label"] = serial
+        box.pack_start(row, False, False, 0)
+
+    def _lighting_editor_update_serial(self) -> None:
+        """Refresh the editor's serial footer (e.g. after read_serial())."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return
+        lab = editor.get("serial_label")
+        if lab is None:
+            return
+        try:
+            lab.set_label(f"Serial: {getattr(self, '_serial', None) or '--'}")
+        except Exception:
+            pass
+
+    def _lighting_editor_add_auto_lights(self, box, editor: dict) -> None:
+        """Auto lights-off section: enable toggle + 5..25% threshold slider."""
+        Gtk = self.Gtk
+        box.pack_start(self._lighting_editor_section_label("Auto lights off"), False, False, 0)
+
+        check = Gtk.CheckButton(label="Turn lights off on low battery")
+        check.set_tooltip_text("Turn the headset lights off once when the battery gets low")
+        check.connect("toggled", self._lighting_editor_auto_lights_toggled)
+        box.pack_start(check, False, False, 0)
+        editor["auto_lights_check"] = check
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        title = Gtk.Label(label="Below")
+        try:
+            title.set_xalign(0.0)
+        except Exception:
+            pass
+        row.pack_start(title, False, False, 0)
+
+        try:
+            scale = Gtk.Scale.new_with_range(
+                Gtk.Orientation.HORIZONTAL,
+                AUTO_LIGHTS_OFF_MIN_PERCENT, AUTO_LIGHTS_OFF_MAX_PERCENT,
+                AUTO_LIGHTS_OFF_STEP_PERCENT)
+        except Exception:
+            scale = Gtk.Scale()
+        try:
+            scale.set_draw_value(False)
+            scale.set_digits(0)
+            scale.set_size_request(200, -1)
+        except Exception:
+            pass
+        for mark in range(AUTO_LIGHTS_OFF_MIN_PERCENT,
+                          AUTO_LIGHTS_OFF_MAX_PERCENT + 1,
+                          AUTO_LIGHTS_OFF_STEP_PERCENT):
+            try:
+                scale.add_mark(mark, Gtk.PositionType.BOTTOM, str(mark))
+            except Exception:
+                pass
+        scale.connect("value-changed", self._lighting_editor_auto_lights_value_changed)
+        row.pack_start(scale, False, False, 0)
+        editor["auto_lights_scale"] = scale
+
+        value_lab = Gtk.Label(label="15%")
+        try:
+            value_lab.set_xalign(0.0)
+        except Exception:
+            pass
+        row.pack_start(value_lab, False, False, 0)
+        editor["auto_lights_value"] = value_lab
+
+        box.pack_start(row, False, False, 0)
+
+    @staticmethod
+    def _auto_lights_off_snap(value) -> int:
+        """Round a threshold to the nearest 5 % within the editor range (5..25)."""
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            v = float(LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT)
+        stepped = int(round(v / AUTO_LIGHTS_OFF_STEP_PERCENT)) * AUTO_LIGHTS_OFF_STEP_PERCENT
+        return max(AUTO_LIGHTS_OFF_MIN_PERCENT,
+                   min(AUTO_LIGHTS_OFF_MAX_PERCENT, stepped))
+
+    def _lighting_editor_load_auto_lights_state(self, editor: dict) -> None:
+        """Populate the auto lights-off toggle/slider from current state.
+
+        Caller holds the loading guard (no signal handlers fire).
+        """
+        threshold = getattr(self, "lights_off_threshold", 0)
+        last = getattr(self, "_lights_off_threshold_last",
+                       LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT)
+        enabled = threshold > 0
+        shown = self._auto_lights_off_snap(threshold if enabled else last)
+        check = editor.get("auto_lights_check")
+        if check is not None:
+            check.set_active(enabled)
+        scale = editor.get("auto_lights_scale")
+        if scale is not None:
+            scale.set_value(shown)
+        self._lighting_editor_update_auto_lights_widgets(editor, shown)
+
+    def _lighting_editor_update_auto_lights_widgets(self, editor: dict, value: int) -> None:
+        """Update the auto lights-off slider sensitivity + value label."""
+        check = editor.get("auto_lights_check")
+        enabled = bool(check.get_active()) if check is not None else False
+        scale = editor.get("auto_lights_scale")
+        if scale is not None:
+            try:
+                scale.set_sensitive(enabled)
+            except Exception:
+                pass
+        lab = editor.get("auto_lights_value")
+        if lab is not None:
+            try:
+                lab.set_label(f"{int(value)}%")
+            except Exception:
+                pass
+
+    def _lighting_editor_auto_lights_toggled(self, *_args) -> None:
+        """Enable/disable the automatic lights-off feature from the editor."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None or editor.get("loading"):
+            return
+        check = editor.get("auto_lights_check")
+        enabled = bool(check.get_active()) if check is not None else False
+        scale = editor.get("auto_lights_scale")
+        value = self._auto_lights_off_snap(
+            scale.get_value() if scale is not None else LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT)
+        self._lights_off_threshold_last = value
+        if enabled:
+            self.lights_off_threshold = value
+            _log(f"Auto lights off enabled at {value}% (Lighting Editor)")
+        else:
+            self.lights_off_threshold = 0
+            _log("Auto lights off disabled (Lighting Editor)")
+        self._lighting_editor_update_auto_lights_widgets(editor, value)
+        self._render_after_auto_lights_change()
+
+    def _lighting_editor_auto_lights_value_changed(self, *_args) -> None:
+        """Snap the threshold slider to 5% steps and apply it live."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None or editor.get("loading"):
+            return
+        scale = editor.get("auto_lights_scale")
+        raw = scale.get_value() if scale is not None else LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT
+        value = self._auto_lights_off_snap(raw)
+        if scale is not None and abs(scale.get_value() - value) > 1e-6:
+            editor["loading"] = True
+            try:
+                scale.set_value(value)
+            finally:
+                editor["loading"] = False
+        self._lights_off_threshold_last = value
+        check = editor.get("auto_lights_check")
+        enabled = bool(check.get_active()) if check is not None else False
+        if enabled:
+            self.lights_off_threshold = value
+            _log(f"Auto lights off threshold set to {value}% (Lighting Editor)")
+        self._lighting_editor_update_auto_lights_widgets(editor, value)
+        if enabled:
+            self._render_after_auto_lights_change()
+
+    def _render_after_auto_lights_change(self) -> None:
+        """Refresh the tray menu so the Auto lights off info row is current."""
+        try:
+            self._render()
+        except Exception:
+            pass
+
+    def _lighting_editor_load_state(self) -> None:
+        """Populate the window widgets from the current lighting state."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return
+        editor["loading"] = True
+        try:
             for el in LIGHT_ELEMENTS:
-                table[el] = []
-                for i in range(LIGHT_SEGMENTS):
-                    rgba = buttons[(el, i)].get_rgba()
-                    table[el].append((int(round(rgba.red * 255)),
-                                      int(round(rgba.green * 255)),
-                                      int(round(rgba.blue * 255))))
-            return table
+                colors = list(self._lighting_table.get(el) or [(0, 0, 0)] * LIGHT_SEGMENTS)
+                for idx in range(LIGHT_SEGMENTS):
+                    r, g, b = colors[idx % len(colors)]
+                    btn = editor["color_buttons"].get((el, idx))
+                    if btn is not None:
+                        btn.set_rgba(self.Gdk.RGBA(r / 255.0, g / 255.0, b / 255.0, 1.0))
+            for value, rb in editor["mode_radios"].items():
+                rb.set_active(value == self._lighting_mode)
+            for value, rb in editor["speed_radios"].items():
+                rb.set_active(value == self._lighting_tempo)
+            self._lighting_editor_update_speed_sensitive()
+            self._lighting_editor_load_auto_lights_state(editor)
+        finally:
+            editor["loading"] = False
+        self._lighting_editor_update_serial()
+        self._lighting_editor_request_preview_redraw()
 
-        response = dialog.run()
-        if response == self.Gtk.ResponseType.OK:
-            self._set_lighting(read_table())
-        elif response == 1:  # Reset to factory
-            self._set_lighting(self._factory_lighting_table())
-        dialog.destroy()
+    def _lighting_editor_fill_color(self, rgb: tuple, element: Optional[int]) -> None:
+        """Set every segment swatch of one element (None = both) - no apply."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return
+        elements = LIGHT_ELEMENTS if element is None else (element,)
+        r, g, b = rgb
+        for el in elements:
+            for idx in range(LIGHT_SEGMENTS):
+                btn = editor["color_buttons"].get((el, idx))
+                if btn is not None:
+                    btn.set_rgba(self.Gdk.RGBA(r / 255.0, g / 255.0, b / 255.0, 1.0))
+
+    def _lighting_editor_apply_preset(self, rgb: tuple) -> None:
+        """Preset button: fill all segments of both elements with one color."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return
+        editor["loading"] = True
+        try:
+            self._lighting_editor_fill_color(rgb, None)
+        finally:
+            editor["loading"] = False
+        self._lighting_editor_request_preview_redraw()
+        self._lighting_editor_schedule_apply()
+
+    def _lighting_editor_pick_element_color(self, element: int) -> None:
+        """All segments… button: one chooser color for a whole element."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return
+        label = "logo" if element == 0 else "ring"
+        rgb = self._lighting_editor_choose_color(f"Pick one color for all {label} segments")
+        if rgb is None:
+            return
+        editor["loading"] = True
+        try:
+            self._lighting_editor_fill_color(rgb, element)
+        finally:
+            editor["loading"] = False
+        self._lighting_editor_request_preview_redraw()
+        self._lighting_editor_schedule_apply()
+
+    def _lighting_editor_pick_both_color(self) -> None:
+        """Custom color… button: one chooser color for logo and ring."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return
+        rgb = self._lighting_editor_choose_color("Pick one color for logo and ring")
+        if rgb is None:
+            return
+        editor["loading"] = True
+        try:
+            self._lighting_editor_fill_color(rgb, None)
+        finally:
+            editor["loading"] = False
+        self._lighting_editor_request_preview_redraw()
+        self._lighting_editor_schedule_apply()
+
+    def _lighting_editor_choose_color(self, title: str) -> Optional[tuple]:
+        """Open the GTK color chooser; returns (r, g, b) or None."""
+        try:
+            dialog = self.Gtk.ColorChooserDialog(title=title)
+            dialog.set_use_alpha(False)
+            try:
+                if dialog.run() != self.Gtk.ResponseType.OK:
+                    return None
+                rgba = dialog.get_rgba()
+                return (int(round(rgba.red * 255)),
+                        int(round(rgba.green * 255)),
+                        int(round(rgba.blue * 255)))
+            finally:
+                dialog.destroy()
+        except Exception as e:
+            _log(f"Lighting Editor color chooser unavailable: {e}")
+            return None
+
+    def _lighting_editor_reset_factory(self) -> None:
+        """Reset the editor to factory colors, 0.5x speed, Default mode."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return
+        factory = self._factory_lighting_table()
+        editor["loading"] = True
+        try:
+            for el in LIGHT_ELEMENTS:
+                for idx in range(LIGHT_SEGMENTS):
+                    r, g, b = factory[el][idx]
+                    btn = editor["color_buttons"].get((el, idx))
+                    if btn is not None:
+                        btn.set_rgba(self.Gdk.RGBA(r / 255.0, g / 255.0, b / 255.0, 1.0))
+            for value, rb in editor["mode_radios"].items():
+                rb.set_active(value is None)  # Default
+            for value, rb in editor["speed_radios"].items():
+                rb.set_active(value == LIGHT_TEMPO)  # 0.5x
+            self._lighting_editor_update_speed_sensitive()
+        finally:
+            editor["loading"] = False
+        self._lighting_editor_request_preview_redraw()
+        self._apply_lighting_editor_state()
+        _log("Lighting Editor: reset to factory defaults")
+
+    def _on_lighting_editor_response(self, _dialog, response) -> None:
+        if response == 1:  # Reset to factory
+            self._lighting_editor_reset_factory()
+            return
+        self._close_lighting_editor()
+
+    def _on_lighting_editor_delete(self, *_args) -> bool:
+        self._close_lighting_editor()
+        return True  # we destroyed the dialog ourselves
+
+    def _close_lighting_editor(self) -> None:
+        """Close the Lighting Editor window (flushing a pending change)."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return
+        pending = False
+        try:
+            if editor.get("apply_source"):
+                self.GLib.source_remove(editor["apply_source"])
+                pending = True
+        except Exception:
+            pass
+        editor["apply_source"] = 0
+        if pending and not editor.get("loading"):
+            try:
+                self._apply_lighting_editor_state()
+            except Exception:
+                pass
+        try:
+            editor["dialog"].destroy()
+        except Exception:
+            pass
+        self._lighting_editor = None
+
+    def _lighting_editor_request_preview_redraw(self) -> None:
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return
+        preview = editor.get("preview")
+        if preview is not None:
+            try:
+                preview.queue_draw()
+            except Exception:
+                pass
+
+    def _lighting_editor_draw_preview(self, widget, cr) -> bool:
+        """Draw a ring/logo preview from the editor's segment colors."""
+        import math
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None:
+            return False
+        table = self._lighting_editor_read_table()
+        w = widget.get_allocated_width()
+        h = widget.get_allocated_height()
+        cx, cy = w / 2.0, h / 2.0
+        outer = min(w, h) * 0.46
+        ring_w = outer * 0.32
+        logo_r = max(2.0, outer - ring_w - outer * 0.18)
+        ring_colors = (table.get(1) or [(0, 0, 0)])[:LIGHT_SEGMENTS]
+        logo_colors = (table.get(0) or [(0, 0, 0)])[:LIGHT_SEGMENTS]
+        n_ring = max(1, len(ring_colors))
+        for i, (r, g, b) in enumerate(ring_colors):
+            a0 = -math.pi / 2 + i * (2 * math.pi / n_ring)
+            a1 = a0 + (2 * math.pi / n_ring)
+            cr.set_source_rgb(r / 255.0, g / 255.0, b / 255.0)
+            cr.set_line_width(ring_w)
+            cr.new_sub_path()
+            cr.arc(cx, cy, max(1.0, outer - ring_w / 2.0), a0, a1)
+            cr.stroke()
+        n_logo = max(1, len(logo_colors))
+        for i, (r, g, b) in enumerate(logo_colors):
+            a0 = -math.pi / 2 + i * (2 * math.pi / n_logo)
+            a1 = a0 + (2 * math.pi / n_logo)
+            cr.set_source_rgb(r / 255.0, g / 255.0, b / 255.0)
+            cr.move_to(cx, cy)
+            cr.arc(cx, cy, logo_r, a0, a1)
+            cr.close_path()
+            cr.fill()
+        return False
 
     def _quit(self):
         try:
@@ -2762,6 +3524,10 @@ class BatteryTrayApp:
             # Battery history (drain-rate estimate) + low-battery alerts.
             self.history.record(battery_sample.percent)
             self._check_low_battery(battery_sample.percent)
+            # Inferred charging state from the battery trend (no HID flag).
+            charging = self.history.charging_inferred()
+            if charging is not None:
+                self._charging_inferred = charging
         else:
             # Surface pyusb errors (most common: permission / claim interface)
             err = getattr(self.pyusb_reader, "last_error", None)
@@ -2863,6 +3629,15 @@ class BatteryTrayApp:
         self._render()
         return True  # keep timer
 
+    def _charging_label(self) -> str:
+        """Quick-popup label for the inferred charging state."""
+        charging = getattr(self, "_charging_inferred", None)
+        if charging is True:
+            return "Charging: yes (inferred)"
+        if charging is False:
+            return "Charging: no (inferred)"
+        return "Charging: --"
+
     def _render(self):
         percent = self.last_sample.percent if self.last_sample else None
         icon = self._battery_icon_name(percent)
@@ -2885,14 +3660,21 @@ class BatteryTrayApp:
             self.indicator.set_status(self.AppIndicator.IndicatorStatus.ACTIVE)
             self._last_icon = icon
 
-        # Menu info row: guaranteed-visible numeric value
+        # Quick popup: guaranteed-visible numeric value (no age here - the
+        # last-check timestamp lives in the Advanced menu).
         if getattr(self, "_status_item", None):
             try:
                 if percent is not None:
-                    age_s = max(0.0, time.time() - self.last_sample.ts)
-                    self._status_item.set_label(f"Battery: {percent}% (updated {age_s:.0f}s ago)")
+                    self._status_item.set_label(f"Battery: {percent}%")
                 else:
-                    self._status_item.set_label("Battery: --% (waiting for data)")
+                    self._status_item.set_label("Battery: --%")
+            except Exception:
+                pass
+
+        # Quick popup: charging state (inferred from the battery trend).
+        if getattr(self, "_menu_charging_item", None):
+            try:
+                self._menu_charging_item.set_label(self._charging_label())
             except Exception:
                 pass
 
@@ -2934,23 +3716,27 @@ class BatteryTrayApp:
                 _log(f"Error updating label: {e}")
                 pass
 
-        # Menu items for the extra headset state (ANC / mic / mix / serial)
+        # Menu items for the extra headset state (quick popup + advanced rows)
         try:
+            if getattr(self, "_adv_updated_item", None) is not None:
+                if percent is not None:
+                    age_s = max(0.0, time.time() - self.last_sample.ts)
+                    self._adv_updated_item.set_label(f"Last update: {age_s:.0f}s ago")
+                else:
+                    self._adv_updated_item.set_label("Last update: --")
             if getattr(self, "_menu_anc_item", None) is not None:
                 anc_label = StatusSample.ANC_NAMES.get(self._anc, None) if self._anc is not None else None
                 self._menu_anc_item.set_label(f"ANC: {anc_label or '--'}")
+            # Show mic state only once we have received any mute/mic event:
+            if self.last_mute_sample is not None:
+                mic = "muted" if self._is_muted else "on"
+            else:
+                mic = "--"
             if getattr(self, "_menu_mic_item", None) is not None:
-                # Show mic state only once we have received any mute/mic event:
-                if self.last_mute_sample is not None:
-                    mic = "muted" if self._is_muted else "on"
-                else:
-                    mic = "--"
                 self._menu_mic_item.set_label(f"Microphone: {mic}")
+            tmp_mix = StatusSample(mix=self._mix)
             if getattr(self, "_menu_mix_item", None) is not None:
-                tmp = StatusSample(mix=self._mix)
-                self._menu_mix_item.set_label(f"Game/Chat: {tmp.mix_label() or '--'}")
-            if getattr(self, "_menu_serial_item", None) is not None:
-                self._menu_serial_item.set_label(f"Serial: {self._serial or '--'}")
+                self._menu_mix_item.set_label(f"Game/Chat: {tmp_mix.mix_label() or '--'}")
             if getattr(self, "_menu_lights_item", None) is not None:
                 lights_txt = "--" if self._lights_on is None else ("on" if self._lights_on else "off")
                 self._menu_lights_item.set_label(f"Lights: {lights_txt}")
@@ -2976,6 +3762,13 @@ class BatteryTrayApp:
             self._update_auto_power_off_radios()
         except Exception:
             pass
+        # Keep an open Lighting Editor's serial footer in sync (the serial is
+        # fetched once per reader lifetime and arrives via this render pass).
+        if getattr(self, "_lighting_editor", None) is not None:
+            try:
+                self._lighting_editor_update_serial()
+            except Exception:
+                pass
 
         # Tooltip with freshness + source + mute status
         if self.last_sample:
@@ -2990,7 +3783,11 @@ class BatteryTrayApp:
             auto_lights_off_status = (f"at {self.lights_off_threshold}%"
                                       if getattr(self, "lights_off_threshold", 0) > 0 else "disabled")
             est_line = f"{est_tip}\n" if est_tip else ""
+            charging = getattr(self, "_charging_inferred", None)
+            charging_status = ("yes (inferred)" if charging is True
+                               else "no (inferred)" if charging is False else "--")
             tip = (f"{self._model_name}: {self.last_sample.percent}%\n"
+                   f"Charging: {charging_status}\n"
                    f"Microphone: {mute_status}\n"
                    f"ANC: {anc_status}\n"
                    f"Game/Chat mix: {mix_status}\n"

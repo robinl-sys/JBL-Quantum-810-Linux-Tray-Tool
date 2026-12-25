@@ -31,13 +31,18 @@ TTL (60 s); `tools/jbl_rgb.py` still uses the old two-pass write.
 ## Testing
 
 ```bash
-python3 tests/test_qe_parity.py jbl_quantum_810_tray.py   # no hardware needed, 47 checks
+python3 tests/test_qe_parity.py jbl_quantum_810_tray.py   # no hardware needed, 104 checks
 ```
 
 Covers: max 1 concurrent ioctl, event-driven polling, power-on marker handling, GET lengths, lighting recipe
 and burst gap, legacy env switches, sidetone guard, auto lights-off on low battery (default 15 %, fires once
-per crossing, re-arm after recovery, abort of in-flight lighting write), HID lock behaviour, SVG tray icon
-generation.
+per crossing, re-arm after recovery, abort of in-flight lighting write), charging inference from the battery
+trend + labels (charging yields no Advanced/tooltip estimate line), asset template substitution/fallback/cache
+hash + asset XML validity, quick popup vs Advanced submenu structure (fake GTK, no duplicated rows/serial),
+Lighting Editor window (structure, load guard, presets, debounced live apply, mode/speed, Solid greys Speed,
+color chooser, reset to factory, single instance, close-flush, preview, auto lights-off toggle + 5-25 %
+slider snapping/clamping/remembered value, serial footer, window icon fallbacks), HID lock behaviour, SVG
+tray icon generation.
 
 Live checks (done): lighting changes live with the single `4b 01` commit; power-cycle gives one refresh
 round; mute/ANC/mix/lights/battery follow events; sidetone guard. Still open: a multi-day real-call run
