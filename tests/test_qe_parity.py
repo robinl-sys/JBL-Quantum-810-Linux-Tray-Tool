@@ -667,11 +667,22 @@ def fake_editor_app():
         _renders=renders, _render=lambda: renders.append(1),
         _serial=None,
         _default_icons=default_icons, _default_icon_names=default_icon_names,
+        call_lights=False, call_lights_only=False, call_color=m.CALL_LIGHT_COLOR,
+        call_apps=m.DEFAULT_CALL_APP_PATTERNS, call_any_mic=False, call_hangover=0.0,
+        call_lights_keep_off=False, call_lights_min_battery=0, call_monitor=None,
+        _call_active=False, _call_app=None, _call_restore=None, _call_suspended=False,
+        _call_suppressed=False, _call_leave_source=0, _call_only_idle_off_done=True,
+        _reapply_call_lights_after_refresh=False,
+        _lighting_busy=False, _lighting_abort=False, _lighting_pending=None,
+        _lights_on=True,
+        hidraw_reader=None, last_sample=None, notifier=mock.MagicMock(),
+        _started_monitors=[],
     )
     def fake_set_lighting(table):
         app._lighting_table = table
         applied.append({el: list(cols) for el, cols in table.items()})
     app._set_lighting = fake_set_lighting
+    app._start_call_monitor = lambda: app._started_monitors.append(1)
     for name in (
         "_open_lighting_editor", "_build_lighting_editor", "_lighting_editor_section_label",
         "_lighting_editor_add_presets", "_lighting_editor_add_colors",
@@ -691,6 +702,11 @@ def fake_editor_app():
         "_lighting_editor_update_auto_lights_widgets", "_lighting_editor_auto_lights_toggled",
         "_lighting_editor_auto_lights_value_changed", "_render_after_auto_lights_change",
         "_set_window_icon", "_lighting_editor_add_footer", "_lighting_editor_update_serial",
+        "_lighting_editor_add_call_lights", "_lighting_editor_load_call_lights_state",
+        "_lighting_editor_update_call_lights_widgets", "_lighting_editor_call_lights_toggled",
+        "_lighting_editor_call_lights_only_toggled", "_lighting_editor_call_lights_color_set",
+        "_set_call_lights_enabled", "_render_safely", "_leave_call_mode",
+        "_cancel_call_leave", "_call_leave_timeout", "_reapply_call_lights",
     ):
         setattr(app, name, getattr(App, name).__get__(app))
     app._auto_lights_off_snap = App._auto_lights_off_snap
@@ -1316,6 +1332,97 @@ quick_menu = app_menu._build_menu()
 adv_menu = by_label(quick_menu.children, "Advanced")[0].submenu
 check("advanced submenu: no Call lights row without --call-lights",
       "Call lights: --" not in [w.label for w in adv_menu.children])
+
+# --- Lighting Editor: in-call lights section (toggle, color, only-in-calls) ------------------
+app_cl = fake_editor_app()
+app_cl.call_lights = True
+app_cl.call_lights_only = True
+app_cl.call_color = (0, 255, 0)
+app_cl._call_only_idle_off_done = True
+app_cl._open_lighting_editor()
+ed_cl = app_cl._lighting_editor
+check("Lighting Editor: in-call lights section reflects the current state",
+      ed_cl["call_lights_check"].get_active() is True
+      and ed_cl["call_lights_only_check"].get_active() is True
+      and rgba_ints(ed_cl["call_lights_color"].get_rgba()) == (0, 255, 0)
+      and ed_cl["call_lights_color"].sensitive is True
+      and ed_cl["call_lights_only_check"].sensitive is True
+      and app_cl._started_monitors == [])
+app_cl._close_lighting_editor()
+
+app_cl2 = fake_editor_app()
+app_cl2.call_lights = False
+app_cl2._open_lighting_editor()
+ed_cl2 = app_cl2._lighting_editor
+check("Lighting Editor: in-call lights disabled opens unchecked with greyed widgets",
+      ed_cl2["call_lights_check"].get_active() is False
+      and ed_cl2["call_lights_color"].sensitive is False
+      and ed_cl2["call_lights_only_check"].sensitive is False)
+ed_cl2["call_lights_check"].set_active(True)
+check("Lighting Editor: enabling call lights starts the capture-stream watch",
+      app_cl2.call_lights is True and app_cl2._started_monitors == [1]
+      and ed_cl2["call_lights_color"].sensitive is True
+      and ed_cl2["call_lights_only_check"].sensitive is True)
+
+class FakeCallMon:
+    def __init__(self): self.stopped = 0
+    def stop(self): self.stopped += 1
+
+fmon = FakeCallMon()
+app_cl2.call_monitor = fmon
+app_cl2._call_active = True
+app_cl2._call_app = "Discord"
+app_cl2._lights_on = True
+ed_cl2["call_lights_check"].set_active(False)
+check("Lighting Editor: disabling stops the watch and ends an active call",
+      app_cl2.call_lights is False and app_cl2.call_monitor is None
+      and fmon.stopped == 1 and app_cl2._call_active is False
+      and ed_cl2["call_lights_color"].sensitive is False)
+
+ed_cl2["call_lights_check"].set_active(True)
+app_cl2._call_only_idle_off_done = True
+ed_cl2["call_lights_only_check"].set_active(True)
+check("Lighting Editor: only-in-calls toggles the flag and re-arms idle lights-off",
+      app_cl2.call_lights_only is True and app_cl2._call_only_idle_off_done is False)
+ed_cl2["call_lights_only_check"].set_active(False)
+check("Lighting Editor: only-in-calls can be switched back off",
+      app_cl2.call_lights_only is False)
+app_cl2._close_lighting_editor()
+
+app_cl3 = fake_editor_app()
+app_cl3.call_lights = True
+app_cl3._open_lighting_editor()
+ed_cl3 = app_cl3._lighting_editor
+ed_cl3["call_lights_color"].set_rgba(RGBA(0.0, 0.5, 1.0, 1.0))
+ed_cl3["call_lights_color"].handlers["color-set"](ed_cl3["call_lights_color"])
+check("Lighting Editor: in-call color set stores the RGB",
+      app_cl3.call_color == (0, 128, 255))
+app_cl3._call_active = True
+app_cl3._call_suppressed = False
+app_cl3.hidraw_reader = mock.MagicMock()
+ed_cl3["call_lights_color"].set_rgba(RGBA(1.0, 0.0, 0.0, 1.0))
+ed_cl3["call_lights_color"].handlers["color-set"](ed_cl3["call_lights_color"])
+check("Lighting Editor: in-call color change re-applies during a live call",
+      app_cl3._applied[-1] == RED_TABLE)
+app_cl3._close_lighting_editor()
+
+# --- CLI: controls + in-call lights are opt-out now -------------------------------------------
+import inspect as _inspect
+sig = _inspect.signature(m.BatteryTrayApp.__init__)
+check("BatteryTrayApp defaults: controls + in-call lights ON",
+      sig.parameters["enable_controls"].default is True
+      and sig.parameters["call_lights"].default is True)
+cli = m.build_arg_parser()
+defaults = cli.parse_args([])
+check("CLI: no opt-out flags by default (controls + call lights stay on)",
+      defaults.no_controls is False and defaults.no_call_lights is False)
+optout = cli.parse_args(["--no-controls", "--no-call-lights"])
+check("CLI: --no-controls / --no-call-lights opt out",
+      optout.no_controls is True and optout.no_call_lights is True)
+compat = cli.parse_args(["--enable-controls", "--call-lights"])
+check("CLI: --enable-controls / --call-lights still accepted (compat no-ops)",
+      compat.enable_controls is True and compat.call_lights is True
+      and compat.no_controls is False and compat.no_call_lights is False)
 
 bad = [r for r in results if not r[1]]
 print("\n%d checks, %d failed" % (len(results), len(bad)))

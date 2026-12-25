@@ -22,7 +22,9 @@ LAUNCHER_DST="${APPLICATIONS_DIR}/jbl-quantum810-tray.desktop"
 ICON_SRC="${ROOT_DIR}/assets/app-icon.svg"
 
 # Any arguments are forwarded to the tray on every launch (baked into the
-# wrapper), e.g.: ./install.sh --enable-controls --notify-mute
+# wrapper). Headset controls and the in-call lights are ON by default; opt out
+# with --no-controls / --no-call-lights, e.g.:
+#   ./install.sh --no-call-lights --notify-mute
 TRAY_ARGS="$*"
 
 echo "==> Installing ${APP_NAME} (user-level)"
@@ -107,8 +109,12 @@ echo
 if [[ -n "${TRAY_ARGS}" ]]; then
   echo "Tray launch flags: ${TRAY_ARGS}"
 else
-  echo "Tip: pass tray flags to bake them in, e.g.: ./install.sh --enable-controls"
-  echo "     (auto lights-off defaults to 15%; tune with --auto-lights-off PERCENT, 0 disables)"
+  echo "Defaults: headset controls + in-call lights (red while Discord/Zoom/... is"
+  echo "          in a call) are ON; auto lights-off at 15%."
+  echo "Tip: pass tray flags to bake them in, e.g.:"
+  echo "     ./install.sh --no-call-lights           # turn the in-call lights off"
+  echo "     ./install.sh --no-controls              # menu controls off"
+  echo "     ./install.sh --auto-lights-off 0        # disable low-battery lights-off"
 fi
 echo
 echo "If the tray does not appear, install the AppIndicator dependencies:"

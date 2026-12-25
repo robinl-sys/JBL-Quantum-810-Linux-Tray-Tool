@@ -33,21 +33,23 @@
   optional mic-mute alerts, and a note when the auto lights-off kicks in.
 - 📈 **Battery history & runtime estimate** - every percentage change is logged and
   the menu shows how much listening time is roughly left.
-- 🎛️ **Optional headset controls** (`--enable-controls`) - cycle ANC, toggle lights,
-  set sidetone, auto power off and a dedicated **Lighting Editor** window (presets,
-  per-segment logo/ring colors, live preview, mode/speed), neatly grouped in an
-  **Advanced** submenu modelled after QuantumENGINE.
-- 📞 **In-call red lights** (`--call-lights`) - while Discord, Zoom, Teams, Slack
-  (or another allowed app) is capturing the microphone, the lights switch to a
-  solid bright red and go back to the previous color/state when the call ends.
-  `--call-lights-only` keeps the headset dark otherwise (lights only in calls).
+- 🎛️ **Headset controls** (on by default; `--no-controls` turns them off) - cycle
+  ANC, toggle lights, set sidetone, auto power off and a dedicated **Lighting
+  Editor** window (presets, per-segment logo/ring colors, live preview,
+  mode/speed), neatly grouped in an **Advanced** submenu modelled after
+  QuantumENGINE.
+- 📞 **In-call red lights** (on by default; toggle in the Lighting Editor or
+  `--no-call-lights`) - while Discord, Zoom, Teams, Slack (or another allowed
+  app) is capturing the microphone, the lights switch to a solid bright red and
+  go back to the previous color/state when the call ends. `--call-lights-only`
+  keeps the headset dark otherwise (lights only in calls).
 - 🎨 **Hand-editable SVG assets** - tray badge template and menu icons live as plain
   SVG files in [`assets/`](assets/README.md), no Python needed to restyle them.
 - 🖥️ **Tested on KDE Plasma and GNOME**.
 
 The popup stays deliberately small: battery %, charging state (inferred from the
-battery trend), game/chat balance, mic/mute state and - with `--enable-controls` -
-the two quick actions you use most. Everything else is one click away in **Advanced**:
+battery trend), game/chat balance, mic/mute state and the two quick actions you
+use most. Everything else is one click away in **Advanced**:
 
 ```text
 Battery: 45%
@@ -55,8 +57,8 @@ Charging: yes (inferred)
 Game/Chat: balanced (8/16)
 Microphone: on
 ────────────
-Cycle ANC (off -> on -> talk-through)   [with --enable-controls]
-Lights: turn off                         [with --enable-controls]
+Cycle ANC (off -> on -> talk-through)    [hidden with --no-controls]
+Lights: turn off / turn on               [hidden with --no-controls]
 ────────────
 Advanced ▸
 Quit
@@ -85,8 +87,8 @@ Serial: ...
 sudo ./setup_udev_rules.sh
 
 # 2) Install as a login service (bakes any flags in for every launch)
-./install.sh                  # battery tray only
-./install.sh --enable-controls  # + ANC / lights / sidetone / RGB menu controls
+./install.sh                  # controls + in-call lights + auto lights-off (default)
+./install.sh --no-controls --no-call-lights   # minimal: battery tray only
 
 # 3) Done - log out/in or start it right away
 ~/.local/bin/jbl-quantum810-tray
@@ -126,19 +128,20 @@ python3 ./jbl_quantum_810_tray.py --auto-lights-off 0   # disable the feature
 ```
 
 You can also bake the flag into your login service: `./install.sh --auto-lights-off 15`.
-With `--enable-controls` you can toggle the feature and adjust the threshold
-from 5 % to 25 % (5 % steps) right inside the **Lighting Editor** window.
-This feature works without `--enable-controls`. Details: [`docs/Usage.md`](docs/Usage.md).
+You can toggle the feature and adjust the threshold from 5 % to 25 % (5 % steps)
+right inside the **Lighting Editor** window. Details: [`docs/Usage.md`](docs/Usage.md).
 
 ## 📞 In-call red lights
 
 While a call app captures the microphone, the headset lights up **solid bright
-red** and goes back to the previous color and lights state once the call ends:
+red** and goes back to the previous color and lights state once the call ends.
+On by default - toggle it (and pick the color / "lights only in calls") in the
+**Lighting Editor**, or start with `--no-call-lights`:
 
 ```bash
-python3 ./jbl_quantum_810_tray.py --call-lights            # red during calls
-python3 ./jbl_quantum_810_tray.py --call-lights --call-lights-only  # lights ONLY in calls
-python3 ./jbl_quantum_810_tray.py --call-lights --call-color ff8800  # other in-call color
+python3 ./jbl_quantum_810_tray.py --no-call-lights                   # turn the feature off
+python3 ./jbl_quantum_810_tray.py --call-lights-only                 # lights ONLY in calls
+python3 ./jbl_quantum_810_tray.py --call-color ff8800                # other in-call color
 ```
 
 - **Detection** is the audio stack itself (`pactl subscribe` + `pactl list
@@ -161,10 +164,10 @@ python3 ./jbl_quantum_810_tray.py --call-lights --call-color ff8800  # other in-
 
 Details: [`docs/RGB_Lighting.md`](docs/RGB_Lighting.md) and [`docs/Usage.md`](docs/Usage.md).
 
-## 🎛️ Optional headset controls
+## 🎛️ Headset controls
 
-Start the tray with `--enable-controls` (or bake it in with `./install.sh --enable-controls`)
-to add these menu entries. They change device state through HID feature reports:
+These menu entries are on by default (start with `--no-controls` to hide them).
+They change device state through HID feature reports:
 
 | Control | Options |
 |---------|---------|
@@ -172,7 +175,7 @@ to add these menu entries. They change device state through HID feature reports:
 | **Lights** | on / off toggle |
 | **Sidetone** | off / low / mid / high (greyed out while muted) |
 | **Auto power off** | off / 30 min / 1 h / 2 h |
-| **Lighting Editor…** | one window: presets, per-segment logo + ring color swatches, live preview, mode + speed, auto lights-off toggle + 5-25 % threshold, serial footer, reset to factory |
+| **Lighting Editor…** | one window: presets, per-segment logo + ring color swatches, live preview, mode + speed, auto lights-off toggle + 5-25 % threshold, in-call lights toggle + color + "lights only in calls", serial footer, reset to factory |
 
 The tray reads the current lights / sidetone / auto-power-off state back and marks it in
 the menu. The RGB protocol was decoded from QuantumENGINE captures and verified live:
@@ -228,9 +231,10 @@ All docs (including the early reverse-engineering notes) are indexed in
   runtime estimate.
 - **Stop the tray before using CLI tools**: it holds an advisory HID lock so two
   processes never interleave requests on the dongle (see [`docs/Tools.md`](docs/Tools.md)).
-- **Controls vs. auto lights-off**: manual controls are opt-in (`--enable-controls`);
-  the automatic lights-off at 15 % is on by default because it protects the remaining
-  battery - disable it with `--auto-lights-off 0`.
+- **Controls vs. auto lights-off**: manual controls and the in-call lights are on by
+  default (`--no-controls` / `--no-call-lights` turn them off, the in-call lights
+  also in the Lighting Editor); the automatic lights-off at 15 % protects the
+  remaining battery - disable it with `--auto-lights-off 0`.
 
 ## 🩺 Troubleshooting
 

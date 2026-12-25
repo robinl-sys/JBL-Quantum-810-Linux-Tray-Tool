@@ -215,11 +215,12 @@ a worker
 thread so the UI never blocks; it skips re-arming while fresh
 (`LIGHT_ARM_TTL`, 60 s) and coalesces rapid color clicks (newest color wins):
 
-- **Tray** (`--enable-controls`): Advanced -> **Lighting Editor…** opens a
+- **Tray** (controls on by default, `--no-controls` hides them): Advanced -> **Lighting Editor…** opens a
   single non-modal window: presets row, five per-segment color swatches per
   element (Logo / Ring) with **All segments…** choosers, a live ring/logo
   preview, **Mode** / **Speed** radio rows (the decoded `0x4c` tempo / `0x4d`
-  mode selectors; "Solid" greys out Speed), **Reset to factory** and **Close**.
+  mode selectors; "Solid" greys out Speed), the **In-call lights** section
+  (enable toggle, in-call color, lights-only-in-calls), **Reset to factory** and **Close**.
   Edits are staged and live-applied after a ~350 ms debounce through the paced
   write worker (clamps, burst gap and coalescing unchanged).
 - **CLI** `tools/jbl_rgb.py`:
@@ -283,12 +284,14 @@ mute actually gates the capture path.
 - `tools/call_probe.py` - call-lights probe (live microphone capture streams via
   `pactl`, no HID access; shows what `--call-lights` would count as a call)
 - `jbl_quantum_810_tray.py` - quick popup shows battery/charging (inferred from
-  the battery trend - no HID flag exists), game/chat, mic state and (with
-  `--enable-controls`) ANC cycle + lights toggle; an **Advanced** submenu
+  the battery trend - no HID flag exists), game/chat, mic state and the
+  ANC cycle + lights toggle (controls on by default, `--no-controls` hides them); an **Advanced** submenu
   (QuantumENGINE-style **Audio** / **Lighting** / **Power** categories + full
   status rows, see `docs/Usage.md`) holds sidetone, auto power off and the
   **Lighting Editor…** window (presets, per-segment swatches, mode/speed,
-  auto lights-off toggle + 5-25 % threshold, serial footer, reset to factory).
+  auto lights-off toggle + 5-25 % threshold, in-call lights toggle/color/only-in-calls,
+  serial footer, reset to factory). In-call red lights are on by default
+  (`--no-call-lights` disables).
   Automatic lights-off on low battery (feature `0x4b`, default at 15 %) is on
   by default. Lighting usage and recipes: `docs/RGB_Lighting.md`; hand-editable
   SVG icons/template: `assets/`.

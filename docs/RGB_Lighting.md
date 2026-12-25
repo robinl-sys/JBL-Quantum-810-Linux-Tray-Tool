@@ -29,7 +29,7 @@ The tray's lighting write is tunable via `--lighting-delay` /
   overwritten. `--default` replays the factory teal table (`33 ff cc`),
   QuantumENGINE on Windows can always restore them.
 
-## Tray controls (with `--enable-controls`)
+## Tray controls (on by default; `--no-controls` hides them)
 
 Advanced -> **Lighting Editor…** opens the Lighting Editor window - one
 non-modal window with the whole setup:
@@ -47,6 +47,12 @@ non-modal window with the whole setup:
 - **Auto lights off**: checkbox to enable/disable the automatic lights-off and
   a **Below ... %** slider for the threshold (5-25 % in 5 % steps); disabled
   greys the slider out, the remembered value is restored on re-enable
+- **In-call lights**: checkbox to enable/disable the in-call lights, an
+  **In-call color** swatch and the **Lights only in calls (off while idle)**
+  checkbox; the color / only-in-calls widgets are greyed out while unchecked.
+  Toggling starts/stops the capture-stream watch; disabling during a call
+  restores the previous lighting immediately, and a color change during a live
+  call is applied right away
 - **Footer**: `Serial: <part/serial>` in the bottom-left corner (updates live
   when the serial is read)
 - **Reset to factory** (teal table + 0.5x + Default) and **Close**
@@ -60,19 +66,19 @@ lighting worker (one write burst, clamps enforced); closing flushes a pending
 change. The window is single-instance (re-selecting the menu item presents the
 open window).
 
-## In-call lights (`--call-lights`)
+## In-call lights (on by default: `--no-call-lights` disables, Lighting Editor toggles)
 
-Opt-in: while a call app captures the microphone the headset shows a solid
+While a call app captures the microphone the headset shows a solid
 bright red (both elements, 5 identical segments of `--call-color`, default
 `ff0000`, mode `Solid` = `0x01`, tempo `0x64`) and goes back to the previous
-table/speed/mode **and lights state** when the call ends. Works without
-`--enable-controls` - it reuses the tray's verified lighting recipe (arm GET
-round if the `LIGHT_ARM_TTL` expired, `0x4c` header + `0x4d` frames per element,
-single `4b 01` commit, >= 1 s between bursts) and the same clamps.
+table/speed/mode **and lights state** when the call ends. It reuses the tray's
+verified lighting recipe (arm GET round if the `LIGHT_ARM_TTL` expired, `0x4c`
+header + `0x4d` frames per element, single `4b 01` commit, >= 1 s between
+bursts) and the same clamps; the runtime toggle lives in the Lighting Editor.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--call-lights` | off | Enable in-call lighting. |
+| `--no-call-lights` | off (feature on by default) | Disable the in-call lights (`--call-lights` is a compat no-op; the Lighting Editor toggles it at runtime). |
 | `--call-color RRGGBB` | `ff0000` | In-call color ("bright red"). |
 | `--call-apps PATTERNS` | built-in allowlist | Comma-separated app-name substrings (replaces `discord, zoom, teams, slack, signal, telegram, skype, mumble, teamspeak, ts3, jitsi, element, whatsapp`). |
 | `--call-any-mic` | off | Any non-corked capture stream counts as a call. |

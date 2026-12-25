@@ -34,9 +34,9 @@ python3 ./jbl_quantum_810_tray.py --refresh 1.0
 python3 ./jbl_quantum_810_tray.py --prefer-hidraw  # recommended for the Quantum 810
 python3 ./jbl_quantum_810_tray.py --no-notifications  # disable desktop notifications
 python3 ./jbl_quantum_810_tray.py --notify-mute      # also notify on mute changes
-python3 ./jbl_quantum_810_tray.py --enable-controls  # menu controls: ANC/lights/sidetone/RGB
+python3 ./jbl_quantum_810_tray.py --no-controls      # hide the menu controls (on by default)
+python3 ./jbl_quantum_810_tray.py --no-call-lights   # no red lights during calls (on by default)
 python3 ./jbl_quantum_810_tray.py --auto-lights-off 15  # auto lights-off threshold (default 15, 0 disables)
-python3 ./jbl_quantum_810_tray.py --call-lights       # red lights during Discord/Zoom/... calls
 ```
 
 | Flag | Meaning |
@@ -45,9 +45,9 @@ python3 ./jbl_quantum_810_tray.py --call-lights       # red lights during Discor
 | `--prefer-hidraw` | Prefer hidraw first (recommended for the Quantum 810). |
 | `--prefer-pyusb` | Compat flag (default order already prefers hidraw on the 810). |
 | `--numeric-icon` / `--no-numeric-icon` | Custom SVG badge with the percentage (default) / native themed battery icon. |
-| `--enable-controls` | Add the manual state-changing controls to the menu (ANC cycle, lights toggle, sidetone, auto power off, RGB lighting). |
-| `--auto-lights-off PERCENT` | Automatically turn the lights off once when the battery drops to `PERCENT` or below (default `15`, `0` disables). Independent of `--enable-controls`. |
-| `--call-lights` | Turn the lights in `--call-color` while a call app captures the microphone and restore the previous lighting when the call ends (opt-in; changes device state). See "In-call lights" below. |
+| `--no-controls` | Hide the menu controls (ANC cycle, lights toggle, sidetone, auto power off, Lighting Editor). They are **on by default**; `--enable-controls` is kept as a compat no-op. |
+| `--auto-lights-off PERCENT` | Automatically turn the lights off once when the battery drops to `PERCENT` or below (default `15`, `0` disables). Independent of the menu controls. |
+| `--no-call-lights` | Disable the in-call lights (red lights while a call app captures the microphone). They are **on by default** and toggleable at runtime in the Lighting Editor; `--call-lights` is kept as a compat no-op. See "In-call lights" below. |
 | `--call-color RRGGBB` | In-call light color (default `ff0000` = bright red). |
 | `--call-apps PATTERNS` | Comma-separated app-name substrings that count as a call; replaces the built-in allowlist (`discord, zoom, teams, slack, signal, telegram, skype, mumble, teamspeak, ts3, jitsi, element, whatsapp`). |
 | `--call-any-mic` | Count any app capturing the microphone as a call (`--call-apps` is then ignored). |
@@ -78,22 +78,22 @@ reports the action (`Battery is at 14% (auto lights-off threshold 15%).`).
 - If a lighting color write is in flight, it is aborted first so its
   lights-on commit cannot override the lights-off.
 - On a failed send the tray retries on the next tick instead of giving up.
-- Works **without** `--enable-controls` (it changes device state via feature
-  report `0x4b`); set `--auto-lights-off 0` to disable it.
+- Changes device state via feature report `0x4b` (independent of the menu
+  controls); set `--auto-lights-off 0` to disable it.
 
 ## In-call lights (Discord / Zoom / Teams / Slack / ...)
 
-With `--call-lights` the headset shows a **solid bright red** (both elements,
-`--call-color`, default `ff0000`, mode `Solid`) while a call is in progress and
-goes back to the previous color, speed, mode **and lights on/off state** when
-the call ends. Works without `--enable-controls` (it changes device state via
-the RGB feature reports `0x4c`/`0x4d`/`0x4b`).
+The headset shows a **solid bright red** (both elements, `--call-color`,
+default `ff0000`, mode `Solid`) while a call is in progress and goes back to
+the previous color, speed, mode **and lights on/off state** when the call ends.
+**On by default** - toggle it (plus the color and "lights only in calls") in
+the Lighting Editor, or use `--no-call-lights` / the flags below.
 
 ```bash
-python3 ./jbl_quantum_810_tray.py --call-lights                    # red during calls
-python3 ./jbl_quantum_810_tray.py --call-lights --call-lights-only # lights ONLY in calls
-python3 ./jbl_quantum_810_tray.py --call-lights --call-any-mic     # any mic capture counts
-python3 ./jbl_quantum_810_tray.py --call-lights --call-apps discord,zoom,brave
+python3 ./jbl_quantum_810_tray.py --no-call-lights                 # turn the feature off
+python3 ./jbl_quantum_810_tray.py --call-lights-only               # lights ONLY in calls
+python3 ./jbl_quantum_810_tray.py --call-any-mic                   # any mic capture counts
+python3 ./jbl_quantum_810_tray.py --call-apps discord,zoom,brave   # custom allowlist
 ```
 
 ### How a call is detected
@@ -162,14 +162,14 @@ Charging: yes (inferred)      (inferred from the battery trend, see below)
 Game/Chat: balanced (8/16)
 Microphone: on
 ────────────
-Cycle ANC (off -> on -> talk-through)   [with --enable-controls]
-Lights: turn off / turn on               [with --enable-controls]
+Cycle ANC (off -> on -> talk-through)    [hidden with --no-controls]
+Lights: turn off / turn on               [hidden with --no-controls]
 ────────────
 Advanced ▸
 Quit
 ```
 
-Without `--enable-controls` the two quick action rows are omitted.
+Without the controls (`--no-controls`) the two quick action rows are omitted.
 
 ### Advanced submenu (QuantumENGINE-style)
 
@@ -177,14 +177,14 @@ Without `--enable-controls` the two quick action rows are omitted.
   battery / charging / mic / game-chat rows, and no serial - that lives in the
   Lighting Editor): `Last update: 3s ago`, `Est. remaining: ...`, `ANC`,
   `Lights`, `Sidetone`, `Auto power off`, `Auto lights off` (plus
-  `Call lights: ...` with `--call-lights`). While charging the
+  `Call lights: ...` while the in-call lights are enabled). While charging the
   estimate row stays `Est. remaining: --` (charging is only shown in the quick
   popup, never in Advanced).
-- **Audio** (`--enable-controls`): **Cycle ANC** + **Sidetone** radio group
+- **Audio** (menu controls): **Cycle ANC** + **Sidetone** radio group
   (off/low/mid/high; read back via `0x5c`, greyed out while muted)
-- **Lighting Editor…** (`--enable-controls`): opens the Lighting Editor window
+- **Lighting Editor…** (menu controls): opens the Lighting Editor window
   (see below)
-- **Power** (`--enable-controls`): **Auto power off** radio group
+- **Power** (menu controls): **Auto power off** radio group
   (off/30 min/1 h/2 h; read back via `0x75`)
 - **Refresh now**
 
@@ -210,6 +210,17 @@ whole lighting setup (no nested submenus):
   Advanced menu; **Reset to factory** does not touch these settings. For a
   persistent value pass `--auto-lights-off PERCENT` / re-run the installer
   (the slider covers 5-25 %, the CLI still accepts any 0-100 value, 0 = off).
+- **In-call lights** - checkbox **Red lights while Discord/Zoom/... is in a
+  call** (runtime toggle for the in-call lights: enabling starts the
+  capture-stream watch, disabling stops it and restores the previous lighting
+  right away if a call is showing the in-call color), an **In-call color**
+  swatch (default bright red; a change during a live call is applied
+  immediately) and the checkbox **Lights only in calls (off while idle)**
+  (`--call-lights-only`; re-arms the one-shot idle lights-off on the next tick).
+  The color and only-in-calls widgets are greyed out while the feature is
+  unchecked. Session-only, like the auto lights-off toggle - pass `--no-call-lights`
+  / `--call-color RRGGBB` / `--call-lights-only` (or bake them with the
+  installer) for persistent values.
 - **Serial footer** - bottom-left shows `Serial: <part/serial>` (moves in from
   the Advanced menu; `Serial: --` until the serial has been read, updated live
   when it arrives)
@@ -256,8 +267,9 @@ apply to every launch (service, autostart and manual runs):
 
 ```bash
 chmod +x ./install.sh
-./install.sh --enable-controls   # controls: ANC, lights, sidetone, RGB lighting
-# add more tray flags if you want, e.g. --notify-mute or --auto-lights-off 20
+./install.sh                      # defaults: controls + in-call lights + auto lights-off
+./install.sh --no-controls --no-call-lights   # minimal: battery tray only
+# add more tray flags if you want, e.g. --call-lights-only or --auto-lights-off 20
 ```
 
 To change the flags later, re-run the installer. To remove:

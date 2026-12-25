@@ -20,10 +20,11 @@ JBL Quantum 810 - Tray Battery Monitor and tools (Linux)
 - Battery history (CSV) + estimated runtime left computed from the
   battery drain rate.
 - Inferred charging state (battery trend; the dongle has no charging flag).
-- Opt-in in-call lights (--call-lights): while Discord/Zoom/Teams/Slack/... captures
-  the microphone (PulseAudio/PipeWire-pulse source-output watched via `pactl`),
-  the lights switch to a solid bright red and the previous lighting is restored
-  when the call ends; --call-lights-only keeps the headset dark between calls.
+- In-call lights (on by default; --no-call-lights disables, toggleable in the
+  Lighting Editor): while Discord/Zoom/Teams/Slack/... captures the microphone
+  (PulseAudio/PipeWire-pulse source-output watched via `pactl`), the lights
+  switch to a solid bright red and the previous lighting is restored when the
+  call ends; --call-lights-only keeps the headset dark between calls.
   See docs/RGB_Lighting.md / docs/Usage.md.
 - Hand-editable SVG assets live in assets/ (tray badge template + menu icons).
 
@@ -187,7 +188,8 @@ LIGHT_MIN_BURST_GAP = 1.0      # seconds between lighting bursts (QuantumENGINE:
 LIGHT_ARM_GET_LENGTHS = {0x51: 13}
 
 # --- In-call lights (Discord / Zoom / Teams / Slack / ...) ---------------------
-# Opt-in (--call-lights): while a call app captures the microphone (a
+# On by default (--no-call-lights disables, Lighting Editor toggles at runtime):
+# while a call app captures the microphone (a
 # non-corked PulseAudio/PipeWire-pulse source-output), the headset lights up
 # in CALL_LIGHT_COLOR and goes back to the previous table/state when the call
 # ends. Detection is the audio stack itself: every call app (Discord, Zoom,
@@ -2163,7 +2165,7 @@ class CallMonitor:
 
 
 class BatteryTrayApp:
-    def __init__(self, refresh_seconds: float, prefer_pyusb: bool, pyusb_detach: bool, numeric_icon: bool = True, enable_controls: bool = False, notifications: bool = True, notify_mute: bool = False, lighting_delay: float = LIGHT_SET_DELAY, lighting_reset_segments: int = LIGHT_RESET_SEGMENTS, lights_off_threshold: int = LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT, call_lights: bool = False, call_color: tuple = CALL_LIGHT_COLOR, call_apps: Optional[tuple] = None, call_any_mic: bool = False, call_hangover: float = CALL_HANGOVER_SECONDS, call_lights_only: bool = False, call_lights_keep_off: bool = False, call_lights_min_battery: int = 0):
+    def __init__(self, refresh_seconds: float, prefer_pyusb: bool, pyusb_detach: bool, numeric_icon: bool = True, enable_controls: bool = True, notifications: bool = True, notify_mute: bool = False, lighting_delay: float = LIGHT_SET_DELAY, lighting_reset_segments: int = LIGHT_RESET_SEGMENTS, lights_off_threshold: int = LIGHTS_OFF_BATTERY_THRESHOLD_DEFAULT, call_lights: bool = True, call_color: tuple = CALL_LIGHT_COLOR, call_apps: Optional[tuple] = None, call_any_mic: bool = False, call_hangover: float = CALL_HANGOVER_SECONDS, call_lights_only: bool = False, call_lights_keep_off: bool = False, call_lights_min_battery: int = 0):
         self.refresh_seconds = max(0.2, refresh_seconds)
         self.prefer_pyusb = prefer_pyusb
 
@@ -2222,7 +2224,8 @@ class BatteryTrayApp:
         # Lighting Editor window state (None while closed; dict while open).
         self._lighting_editor: Optional[dict] = None
 
-        # In-call lights (opt-in --call-lights): the headset lights up in
+        # In-call lights (on by default; --no-call-lights / Lighting Editor
+        # toggle): the headset lights up in
         # call_color while a call app captures the microphone and goes back to
         # the snapshot taken at call start when the call ends (see
         # docs/RGB_Lighting.md). `_call_suspended` = the user toggled the
@@ -2313,7 +2316,7 @@ class BatteryTrayApp:
         self.GLib.timeout_add(int(self.refresh_seconds * 1000), self._tick)
         self._watch_system_sleep()
 
-        # In-call lights: watch microphone capture streams (opt-in --call-lights).
+        # In-call lights: watch microphone capture streams (on by default).
         if self.call_lights:
             self._start_call_monitor()
 
@@ -2443,7 +2446,7 @@ class BatteryTrayApp:
         menu.append(self._menu_mic_item)
 
         if self.enable_controls:
-            # Quick actions (state-changing, opt-in via --enable-controls).
+            # Quick actions (state-changing, on by default, --no-controls hides them).
             menu.append(self.Gtk.SeparatorMenuItem())
 
             anc_item = self._make_menu_item("Cycle ANC (off -> on -> talk-through)", icon="anc")
@@ -2501,7 +2504,7 @@ class BatteryTrayApp:
             advanced_menu.append(self._menu_call_lights_item)
 
         if self.enable_controls:
-            # State-changing controls (opt-in via --enable-controls), grouped
+            # State-changing controls (on by default, --no-controls hides them), grouped
             # like QuantumENGINE: Audio, Lighting, Power.
             advanced_menu.append(self.Gtk.SeparatorMenuItem())
 
@@ -3021,7 +3024,7 @@ class BatteryTrayApp:
                  f"(attempt {attempt + 1}/{retries}, read-back 0x4a={echoed})")
         return False
 
-    # -- In-call lights (opt-in --call-lights; see docs/RGB_Lighting.md) ------
+    # -- In-call lights (on by default; see docs/RGB_Lighting.md) -------------
 
     def _start_call_monitor(self) -> None:
         """Start watching microphone capture streams for call apps."""
@@ -3176,6 +3179,42 @@ class BatteryTrayApp:
         self._lighting_mode = CALL_LIGHT_MODE
         self._set_lighting(build_call_lighting_table(self.call_color))
 
+    def _render_safely(self) -> None:
+        """Refresh the tray menu from a Lighting Editor handler (never raises)."""
+        try:
+            self._render()
+        except Exception:
+            pass
+
+    def _set_call_lights_enabled(self, enabled: bool) -> None:
+        """Runtime toggle for the in-call lights (Lighting Editor checkbox).
+
+        Off: stop watching the capture streams and, when a call is showing the
+        in-call color right now, restore the snapshot immediately. On: start
+        watching (the idle lights-off of --call-lights-only re-arms, so the
+        next tick turns them off while idle).
+        """
+        enabled = bool(enabled)
+        if enabled == bool(getattr(self, "call_lights", False)):
+            return
+        self.call_lights = enabled
+        if not enabled:
+            monitor = getattr(self, "call_monitor", None)
+            if monitor is not None:
+                try:
+                    monitor.stop()
+                except Exception:
+                    pass
+                self.call_monitor = None
+            if self._call_active:
+                # Disabled mid-call: restore the snapshot right away.
+                self._leave_call_mode()
+            _log("Call lights disabled (Lighting Editor)")
+            return
+        self._call_only_idle_off_done = False
+        _log("Call lights enabled (Lighting Editor)")
+        self._start_call_monitor()
+
     def _open_lighting_editor(self) -> None:
         """Open the Lighting Editor window (or present the existing one)."""
         editor = getattr(self, "_lighting_editor", None)
@@ -3230,6 +3269,9 @@ class BatteryTrayApp:
             "auto_lights_check": None,
             "auto_lights_scale": None,
             "auto_lights_value": None,
+            "call_lights_check": None,
+            "call_lights_only_check": None,
+            "call_lights_color": None,
             "serial_label": None,
             "preview": None,
             "loading": True,
@@ -3248,6 +3290,8 @@ class BatteryTrayApp:
         self._lighting_editor_add_effect(box, editor)
         box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
         self._lighting_editor_add_auto_lights(box, editor)
+        box.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 0)
+        self._lighting_editor_add_call_lights(box, editor)
         self._lighting_editor_add_footer(box, editor)
 
         dialog.connect("response", self._on_lighting_editor_response)
@@ -3569,6 +3613,112 @@ class BatteryTrayApp:
         except Exception:
             pass
 
+    def _lighting_editor_add_call_lights(self, box, editor: dict) -> None:
+        """In-call lights section: enable toggle, in-call color, only-in-calls."""
+        Gtk = self.Gtk
+        box.pack_start(self._lighting_editor_section_label("In-call lights"), False, False, 0)
+
+        check = Gtk.CheckButton(label="Red lights while Discord/Zoom/... is in a call")
+        check.set_tooltip_text("Turn the headset lights on in the in-call color while a "
+                              "call app captures the microphone (pactl)")
+        check.connect("toggled", self._lighting_editor_call_lights_toggled)
+        box.pack_start(check, False, False, 0)
+        editor["call_lights_check"] = check
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        title = Gtk.Label(label="In-call color")
+        try:
+            title.set_xalign(0.0)
+        except Exception:
+            pass
+        row.pack_start(title, False, False, 0)
+        color_btn = Gtk.ColorButton()
+        color_btn.set_use_alpha(False)
+        color_btn.set_tooltip_text("Color used while a call is in progress (default: bright red)")
+        color_btn.connect("color-set", self._lighting_editor_call_lights_color_set)
+        row.pack_start(color_btn, False, False, 0)
+        editor["call_lights_color"] = color_btn
+        box.pack_start(row, False, False, 0)
+
+        only_check = Gtk.CheckButton(label="Lights only in calls (off while idle)")
+        only_check.set_tooltip_text("Keep the lights off while idle; a manual lights-on "
+                                    "is respected until the next call ends")
+        only_check.connect("toggled", self._lighting_editor_call_lights_only_toggled)
+        box.pack_start(only_check, False, False, 0)
+        editor["call_lights_only_check"] = only_check
+
+    def _lighting_editor_load_call_lights_state(self, editor: dict) -> None:
+        """Populate the in-call lights widgets from the current state.
+
+        Caller holds the loading guard (no signal handlers fire).
+        """
+        check = editor.get("call_lights_check")
+        if check is not None:
+            check.set_active(bool(getattr(self, "call_lights", False)))
+        only_check = editor.get("call_lights_only_check")
+        if only_check is not None:
+            only_check.set_active(bool(getattr(self, "call_lights_only", False)))
+        color_btn = editor.get("call_lights_color")
+        if color_btn is not None:
+            r, g, b = getattr(self, "call_color", CALL_LIGHT_COLOR) or CALL_LIGHT_COLOR
+            color_btn.set_rgba(self.Gdk.RGBA(r / 255.0, g / 255.0, b / 255.0, 1.0))
+        self._lighting_editor_update_call_lights_widgets(editor)
+
+    def _lighting_editor_update_call_lights_widgets(self, editor: dict) -> None:
+        """Grey out the in-call color / only-in-calls widgets while disabled."""
+        check = editor.get("call_lights_check")
+        enabled = bool(check.get_active()) if check is not None else False
+        for key in ("call_lights_color", "call_lights_only_check"):
+            widget = editor.get(key)
+            if widget is not None:
+                try:
+                    widget.set_sensitive(enabled)
+                except Exception:
+                    pass
+
+    def _lighting_editor_call_lights_toggled(self, *_args) -> None:
+        """Enable/disable the in-call lights from the editor (starts/stops the watch)."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None or editor.get("loading"):
+            return
+        check = editor.get("call_lights_check")
+        enabled = bool(check.get_active()) if check is not None else False
+        self._set_call_lights_enabled(enabled)
+        self._lighting_editor_update_call_lights_widgets(editor)
+        self._render_safely()
+
+    def _lighting_editor_call_lights_only_toggled(self, *_args) -> None:
+        """Toggle 'lights only in calls' from the editor (re-arms the idle off)."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None or editor.get("loading"):
+            return
+        check = editor.get("call_lights_only_check")
+        only = bool(check.get_active()) if check is not None else False
+        self.call_lights_only = only
+        if only:
+            # Re-arm the startup one-shot: the next tick turns the idle lights off.
+            self._call_only_idle_off_done = False
+        _log(f"Call lights: only in calls {'on' if only else 'off'} (Lighting Editor)")
+        self._render_safely()
+
+    def _lighting_editor_call_lights_color_set(self, *_args) -> None:
+        """Set the in-call color from the editor; re-assert it during a live call."""
+        editor = getattr(self, "_lighting_editor", None)
+        if editor is None or editor.get("loading"):
+            return
+        btn = editor.get("call_lights_color")
+        rgba = btn.get_rgba() if btn is not None else None
+        if rgba is None:
+            return
+        color = (int(round(rgba.red * 255)), int(round(rgba.green * 255)),
+                 int(round(rgba.blue * 255)))
+        self.call_color = color
+        _log("Call lights: in-call color #%02x%02x%02x (Lighting Editor)" % color)
+        if self._call_active and not self._call_suppressed:
+            # A call is showing the in-call color right now: apply the new one.
+            self._reapply_call_lights()
+        self._render_safely()
+
     def _lighting_editor_load_state(self) -> None:
         """Populate the window widgets from the current lighting state."""
         editor = getattr(self, "_lighting_editor", None)
@@ -3598,6 +3748,7 @@ class BatteryTrayApp:
                 rb.set_active(value == tempo)
             self._lighting_editor_update_speed_sensitive()
             self._lighting_editor_load_auto_lights_state(editor)
+            self._lighting_editor_load_call_lights_state(editor)
         finally:
             editor["loading"] = False
         self._lighting_editor_update_serial()
@@ -4470,7 +4621,8 @@ class BatteryTrayApp:
         self.Gtk.main()
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
+    """CLI parser (separate from main() so the flag defaults are testable)."""
     parser = argparse.ArgumentParser(description="JBL Quantum 810 tray battery monitor (AppIndicator)")
     parser.add_argument("--refresh", type=float, default=1.0, help="Refresh interval in seconds (default: 1.0)")
     parser.add_argument(
@@ -4502,9 +4654,15 @@ def main() -> int:
     parser.add_argument(
         "--enable-controls",
         action="store_true",
-        help="Add headset controls to the menu (ANC cycle, lights toggle, "
-        "sidetone, auto power off). These CHANGE device state via HID feature "
-        "reports.",
+        help="(compat) The headset controls are ON by default now; use "
+        "--no-controls to turn them off.",
+    )
+    parser.add_argument(
+        "--no-controls",
+        action="store_true",
+        help="Do not add the headset controls to the menu (ANC cycle, lights "
+        "toggle, sidetone, auto power off, Lighting Editor). They are on by "
+        "default and CHANGE device state via HID feature reports.",
     )
     parser.add_argument(
         "--lighting-delay",
@@ -4549,10 +4707,15 @@ def main() -> int:
     parser.add_argument(
         "--call-lights",
         action="store_true",
-        help="Turn the headset lights in --call-color while a call app "
-        "(Discord, Zoom, Teams, Slack, ...) captures the microphone and "
-        "restore the previous lighting when the call ends. Opt-in; changes "
-        "device state via the RGB feature reports (0x4c/0x4d/0x4b).",
+        help="(compat) The in-call lights are ON by default now; use "
+        "--no-call-lights to turn them off.",
+    )
+    parser.add_argument(
+        "--no-call-lights",
+        action="store_true",
+        help="Disable the in-call lights (no red lights while Discord/Zoom/"
+        "Teams/Slack/... captures the microphone). Toggleable at runtime in "
+        "the Lighting Editor.",
     )
     parser.add_argument(
         "--call-color",
@@ -4604,7 +4767,11 @@ def main() -> int:
         help="Do not light the in-call color at or below PERCENT battery "
         "(default: 0 = no guard).",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> int:
+    args = build_arg_parser().parse_args()
 
     call_apps = None
     if args.call_apps:
@@ -4615,13 +4782,13 @@ def main() -> int:
         prefer_pyusb=(not args.prefer_hidraw),
         pyusb_detach=args.pyusb_detach_kernel,
         numeric_icon=(not args.no_numeric_icon),
-        enable_controls=args.enable_controls,
+        enable_controls=(not args.no_controls),
         notifications=(not args.no_notifications),
         notify_mute=args.notify_mute,
         lighting_delay=args.lighting_delay,
         lighting_reset_segments=args.lighting_reset_segments,
         lights_off_threshold=args.auto_lights_off,
-        call_lights=args.call_lights,
+        call_lights=(not args.no_call_lights),
         call_color=parse_call_color(args.call_color),
         call_apps=call_apps,
         call_any_mic=args.call_any_mic,
